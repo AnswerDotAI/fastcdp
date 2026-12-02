@@ -28,11 +28,11 @@ dev = ["pyskills>=0.0.30"]
 Repository = "https://github.com/AnswerDotAI/fastcdp"
 Documentation = "https://AnswerDotAI.github.io/fastcdp/"
 
-[project.entry-points.nbdev]
-fastcdp = "fastcdp._modidx:d"
-
 [project.entry-points.pyskills]
 fastcdp = "fastcdp.skill"
+
+[project.entry-points.fastship]
+fastcdp = "fastcdp._modidx:d"
 [project.scripts]
 fastcdp-setup = "fastcdp.setup:main"
 fastcdp-vitest-bridge = "fastcdp.vitest:bridge_main"
@@ -47,14 +47,19 @@ include = ["fastcdp", "fastcdp.*"]
 [tool.setuptools.package-data]
 fastcdp = ["*.json", "*.js", "icons/*"]
 
-[tool.nbdev]
-to_meta = ["export"]
-allowed_metadata_keys = ['solveit']
-allowed_cell_metadata_keys = ['solveit_ai']
-
 [tool.chkstyle]
 skip_paths = ["_modidx.py"]
 
 [tool.fastship]
 release = "tag"
 version-files = ["package.json"]
+to-meta = ["export"]
+allowed-metadata-keys = ['solveit']
+allowed-cell-metadata-keys = ['solveit_ai']
+math = "dollars"
+title = "fastcdp"
+site-url = "https://AnswerDotAI.github.io/fastcdp"
+description = "Lightweight Chrome Debug Protocol (CDP) client for python"
+open-graph = true
+twitter-card = true
+toc = true
