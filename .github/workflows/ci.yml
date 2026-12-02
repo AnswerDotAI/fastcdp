@@ -15,10 +15,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: AnswerDotAI/workflows/setup-uv@master
         with:
           python-version: '3.13'
-      - run: pip install build
+      - run: uv pip install --system build
       - run: python -m build
       - uses: pypa/gh-action-pypi-publish@release/v1
       - uses: actions/upload-artifact@v7
