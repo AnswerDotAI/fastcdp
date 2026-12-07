@@ -1,6 +1,6 @@
 """Run Vitest against an existing Chrome through fastcdp
 
-`Vitest` owns the test runner and its hidden page, which has no visible tab or window. It connects to CDP Chrome on port 9223 unless you pass an existing `CDP` connection. It never launches or quits Chrome.
+`Vitest` opens a hidden test page by default. Pass `hidden=False` on Chrome builds that require a regular background tab. It connects to CDP Chrome on port 9223 unless you pass an existing `CDP` connection. It never launches or quits Chrome.
 
 Install `vite-plus`, `@vitest/browser`, and `fastcdp-vitest` in your JavaScript project. Import `fastcdp` from `fastcdp-vitest` in `vite.config.js` and configure Browser Mode with `provider: fastcdp()` and one `{ browser: 'chromium' }` instance. Run `vp test` or `vp test watch` directly (the provider spawns `fastcdp-vitest-bridge` automatically), or drive runs from Python with `Vitest`.
 
@@ -38,8 +38,9 @@ class Vitest:
     def __init__(self,
         root:str|Path='.', # JavaScript project containing the Vitest config and dependencies
         cdp:CDP=None, # Existing connection; otherwise connect to CDP Chrome on 9223
+        hidden:bool=True, # Hide the test tab from the tab strip; False opens a background tab without focusing it
     ):
-        self.root,self.cdp,self._owned = Path(root).resolve(),cdp,cdp is None
+        self.root,self.cdp,self._owned,self.hidden = Path(root).resolve(),cdp,cdp is None,hidden
         self.page,self._proc = None,None
 
     async def __aenter__(self):
@@ -149,7 +150,7 @@ async def _keyboard(self:Vitest, actions, unreleased=(), auto_close=False):
 async def _action(self:Vitest, m):
     if m.action == 'open':
         if self.page is None:
-            target = await self.cdp.target.createTarget(url='about:blank', background=True, hidden=True)
+            target = await self.cdp.target.createTarget(url='about:blank', background=True, hidden=self.hidden)
             self.page = await self.cdp.attach_page(target)
         self.url = m.url
         await self.page.network.enable()
