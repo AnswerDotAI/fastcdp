@@ -13,7 +13,7 @@ notation: /why
 ### Discover
 
 - protocol: `xdir(page.DOM, 'focus')` → `doc(page.DOM.focus)`; by description: `cdp_search(q)`
-- returned tree, result: `doc()` its type    /displaying shows page content, not methods
+- accessibility: bare `tree` for page content; `from fastcdp.core import AXNode`, then `doc(AXNode)` for inherited methods (`find`, `view`, `up`)
 - browser commands async; tree inspection sync; context managers: `async with`
 
 ### Act, verify

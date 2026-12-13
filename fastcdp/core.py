@@ -502,10 +502,19 @@ async def remote_page(cls:CDP,
 @patch
 async def new_page(self:CDP,
     background:bool=False, # Open the tab without focusing it, so the browser window is not raised
+    hidden:bool=False, # Omit the tab from the tab strip; implies background
+    **kwargs # Other Target.createTarget options, e.g. newWindow, width and height
 ):
-    "Create a new tab, return Page"
-    t = await self.target.createTarget(url='about:blank', background=background)
-    await asyncio.sleep(0.1)
+    """Open a blank tab and return its `Page`.
+
+    If Chrome needs a window to create a hidden tab and has no pages, open a background window and leave it open."""
+    create = self.target.createTarget
+    opts = dict(url='about:blank', background=background or hidden, hidden=hidden, **kwargs)
+    try: t = await create(**opts)
+    except RuntimeError as e:
+        if not hidden or 'Hidden target can be created only when remote debugging is enabled' not in str(e): raise
+        if not await self.pages: await create(url='about:blank', newWindow=True, background=True)
+        t = await create(**opts)
     return await Page.new(t, self)
 
 # %% #5953f55c
