@@ -149,9 +149,7 @@ async def _keyboard(self:Vitest, actions, unreleased=(), auto_close=False):
 @patch
 async def _action(self:Vitest, m):
     if m.action == 'open':
-        if self.page is None:
-            target = await self.cdp.target.createTarget(url='about:blank', background=True, hidden=self.hidden)
-            self.page = await self.cdp.attach_page(target)
+        if self.page is None: self.page = await self.cdp.new_page(background=True, hidden=self.hidden)
         self.url = m.url
         await self.page.network.enable()
         await self.page.network.setCacheDisabled(cacheDisabled=True)
