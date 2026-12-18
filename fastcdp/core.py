@@ -1198,9 +1198,11 @@ async def type(self:CDP,
     for ch in text.replace('\r\n', '\n').replace('\r', '\n'): await self.press('Enter' if ch == '\n' else ch, sid=sid)
 
 # %% #c126d3d4
+def _frame_url(f): return f['url'] + (f.get('urlFragment') or '')
+
 def _nav_url(m, fid):
     p = m['params']
-    if m['method'] == 'Page.frameNavigated': return p['frame']['url'] if p['frame']['id'] == fid else None
+    if m['method'] == 'Page.frameNavigated': return _frame_url(p['frame']) if p['frame']['id'] == fid else None
     return p['url'] if p['frameId'] == fid else None
 
 @patch
@@ -1242,7 +1244,7 @@ async def click_and_wait(self:CDP,
 @patch
 async def url(self:CDP, sid:str=None)->str:
     "Current URL of the page's top frame"
-    return (await self.page.getFrameTree(sid=sid))['frame']['url']
+    return _frame_url((await self.page.getFrameTree(sid=sid))['frame'])
 
 @patch
 async def title(self:CDP, sid:str=None)->str:
