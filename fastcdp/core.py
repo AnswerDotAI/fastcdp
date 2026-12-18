@@ -178,13 +178,17 @@ _chrome_bins = dict(Darwin=['/Applications/Google Chrome.app/Contents/MacOS/Goog
     '/Applications/Chromium.app/Contents/MacOS/Chromium'],
     Linux=['google-chrome', 'chromium', 'chromium-browser'])
 
+def _in_container():
+    return platform.system() == 'Linux' and (
+        os.geteuid() == 0 or Path('/.dockerenv').exists() or Path('/run/.containerenv').exists() or bool(os.environ.get('container')))
+
 def chrome_bin():
-    "Path of the installed Chrome/Chromium binary (`$FASTCDP_CHROME` overrides)"
+    "Path of the installed Chrome/Chromium binary (`$FASTCDP_CHROME` overrides; falls back to Chrome for Testing)"
     if (p := os.environ.get('FASTCDP_CHROME')): return p
     bins = _chrome_bins.get(platform.system(), _chrome_bins['Linux'])
-    b = first(b for b in bins if Path(b).exists() or shutil.which(b))
-    if not b: raise FileNotFoundError('No Chrome or Chromium found; set FASTCDP_CHROME')
-    return b
+    if (b := first(b for b in bins if Path(b).exists() or shutil.which(b))): return b
+    try: return str(testing_chrome())
+    except FileNotFoundError: raise FileNotFoundError('No Chrome or Chromium found; run fastcdp-setup --install stable or set FASTCDP_CHROME') from None
 
 # %% #a4a89507
 async def _stop_chrome(proc):
@@ -196,6 +200,26 @@ async def _stop_chrome(proc):
         proc.kill()
         await proc.wait()
 
+def _chrome_flags(d, headless=False, window_size=None, args=None):
+    flags = [f'--user-data-dir={d}', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check']
+    if headless: flags.append('--headless=new')
+    if window_size: flags.append(f'--window-size={window_size[0]},{window_size[1]}')
+    if _in_container(): flags += ['--no-sandbox', '--disable-dev-shm-usage']
+    if args: flags += [a for a in args if a not in flags]
+    return flags
+
+async def _wait_chrome_port(proc, f, errp, timeout):
+    def _err(msg):
+        detail = errp.read_text(errors='replace').strip()[-1000:] if errp.exists() else ''
+        return f'{msg}\n{detail}' if detail else msg
+    async def _ready():
+        if f.exists(): return True
+        if proc.returncode is not None:
+            await proc.wait()
+            raise RuntimeError(_err('Chrome exited at launch; check its system dependencies and profile directory'))
+    try: await wait_until(_ready, 'Chrome debug endpoint', timeout=timeout, sleep=0.05)
+    except TimeoutError as e: raise TimeoutError(_err(str(e))) from None
+
 
 # %% #e2ed788d
 @patch(cls_method=True)
@@ -206,10 +230,12 @@ async def launch(cls:CDP,
     timeout:int=10, # Seconds to wait for the debug endpoint
     reuse:bool=True, # Connect to an instance already running on this profile? (Else raise)
     chrome:str|Path=None, # Explicit executable; otherwise use installed Chrome (`FASTCDP_CHROME` overrides)
+    args:list[str]=None, # Extra Chrome CLI flags
+    window_size:tuple[int,int]=None, # Initial browser window `(width, height)`
 ):
     """Start or reuse Chrome on a separate profile and connect to it.
 
-    The default profile persists across runs. Supply a temporary directory for isolated work. `headless` applies when starting a browser, not when reusing one. `quit` stops the browser; `close` only disconnects.
+    The default profile persists across runs. Supply a temporary directory for isolated work. `headless`, `args`, and `window_size` apply when starting a browser, not when reusing one. In Linux containers (or as root), `--no-sandbox` and `--disable-dev-shm-usage` are added automatically. `quit` stops the browser; `close` only disconnects.
     """
     d = Path(user_data_dir) if user_data_dir else Path.home()/'.cache'/'fastcdp'/'profile'
     d.mkdir(parents=True, exist_ok=True)
@@ -224,16 +250,12 @@ async def launch(cls:CDP,
             except (OSError, websockets.WebSocketException) as e: raise RuntimeError(f'port {port} from {f} is in use but not connectable; is something other than Chrome using it?') from e
             self.proc,self.port = None,port
             return self
-    args = [f'--user-data-dir={d}', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check']
-    if headless: args.append('--headless=new')
-    proc = await asyncio.create_subprocess_exec(chrome or chrome_bin(), *args,
-        stdout=asyncio.subprocess.DEVNULL)
+    errp = d/'chrome.err'
+    with errp.open('wb') as errf:
+        proc = await asyncio.create_subprocess_exec(chrome or chrome_bin(), *_chrome_flags(d, headless, window_size, args),
+            stdout=asyncio.subprocess.DEVNULL, stderr=errf)
     try:
-        deadline = asyncio.get_event_loop().time() + timeout
-        while not f.exists():
-            if proc.returncode is not None: raise RuntimeError('Chrome exited at launch; check its system dependencies and profile directory')
-            if asyncio.get_event_loop().time() > deadline: raise TimeoutError('Timed out waiting for Chrome debug endpoint')
-            await asyncio.sleep(0.05)
+        await _wait_chrome_port(proc, f, errp, timeout)
         ci = cdp_conninfo(d=d)
         self = await cls.connect(wsconn=ci, debug=debug)
         self.proc,self.port = proc, int(ci.split('/', 1)[0])
@@ -260,11 +282,14 @@ async def testing(cls:CDP,
     version:str=None, # Exact installed Chrome for Testing version; latest installation if None
     debug:bool=None, # Print protocol events?
     timeout:int=10, # Seconds to wait for the debug endpoint
+    args:list[str]=None, # Extra Chrome CLI flags
+    window_size:tuple[int,int]=None, # Initial browser window `(width, height)`
 ):
     "Own a fresh Chrome for Testing and temporary profile for the duration of an `async with` block"
     chrome = testing_chrome(version)
     with TemporaryDirectory(prefix='fastcdp-testing-') as profile:
-        cdp = await cls.launch(user_data_dir=profile, headless=headless, debug=debug, timeout=timeout, reuse=False, chrome=chrome)
+        cdp = await cls.launch(user_data_dir=profile, headless=headless, debug=debug, timeout=timeout,
+            reuse=False, chrome=chrome, args=args, window_size=window_size)
         try: yield cdp
         finally:
             try:
@@ -273,7 +298,6 @@ async def testing(cls:CDP,
             finally:
                 await _stop_chrome(cdp.proc)
                 await cdp.close()
-
 
 # %% #1e09344e
 @patch(cls_method=True)
@@ -538,7 +562,10 @@ _nav_evs = ('Page.frameNavigated','Page.navigatedWithinDocument')
 
 
 def _check_wait(wait):
-    if wait not in (None, 'load', 'idle'): raise ValueError("wait must be 'load', 'idle', or None")
+    if wait not in (None, 'domcontentloaded', 'load', 'idle'): raise ValueError("wait must be 'domcontentloaded', 'load', 'idle', or None")
+
+
+def _wait_event(wait): return 'Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired'
 
 
 async def _event_wait(q, sid, deadline, pred, what):
@@ -574,22 +601,22 @@ async def _idle_wait(self:CDP, q, sid, deadline, idle_ms):
 async def goto(self:CDP,
     url:str, # URL to navigate to
     sid:str=None, # Session to navigate
-    wait:str|None='load', # 'load' (default), 'idle', or None
+    wait:str|None='load', # 'load' (default), 'domcontentloaded', 'idle', or None
     timeout:float=10, # Maximum seconds for navigation and the requested wait
     idle_ms:int=100, # Quiet time after load when `wait='idle'`
 ):
     """Navigate to `url`, perform the requested wait, and raise on a navigation error.
 
-    `load` waits for document load; `idle` also waits for initial network activity to settle. Neither guarantees application-specific readiness. Use a content wait for in-place UI updates. `wait=None` skips navigation waiting.
+    `domcontentloaded` waits for initial HTML parsing; `load` waits for document load; `idle` also waits for initial network activity to settle. None guarantees application-specific readiness. Use a content wait for in-place UI updates. `wait=None` skips navigation waiting.
     """
     _check_wait(wait)
     await self.page.enable(sid=sid)
     if wait == 'idle': await self.network.enable(sid=sid)
     deadline = asyncio.get_event_loop().time() + timeout
-    async with self.on('Page.loadEventFired') as lq, self.on(*_ready_evs) as iq:
+    async with self.on(_wait_event(wait)) as lq, self.on(*_ready_evs) as iq:
         r = await self.page.navigate(sid=sid, url=url)
         if isinstance(r, dict) and (err := r.get('errorText')): raise RuntimeError(f'navigate {url[:100]}: {err}')
-        if wait is not None and isinstance(r, dict) and r.get('loaderId'): await _event_wait(lq, sid, deadline, noop, 'page load')
+        if wait is not None and isinstance(r, dict) and r.get('loaderId'): await _event_wait(lq, sid, deadline, noop, wait)
         if wait == 'idle': await self._idle_wait(iq, sid, deadline, idle_ms)
 
 # %% #dbca1de3
@@ -604,11 +631,49 @@ async def set_content(self:CDP, html:str, sid:str=None):
 
 # %% #2cea0ba8
 @patch
-async def screenshot(self:CDP, sid:str=None, full:bool=False):
+async def screenshot(self:CDP,
+    sid:str=None, # Session to capture
+    full:bool=False, # Capture the whole scrollable page instead of just the viewport?
+    format:str='png', # Image format: 'png', 'jpeg', or 'webp'
+    quality:int=None, # Compression quality 0-100 (for 'jpeg' or 'webp')
+    raw:bool=False, # Return raw image bytes instead of an `IPython.display.Image`?
+):
     "Screenshot of the viewport, or the whole scrollable page if `full`"
+    kw = dict(format=format, captureBeyondViewport=full)
+    if quality is not None: kw['quality'] = quality
+    data = base64.b64decode(await self.page.captureScreenshot(sid=sid, **kw))
+    if raw: return data
     from IPython.display import Image
-    b64 = await self.page.captureScreenshot(sid=sid, format='png', captureBeyondViewport=full)
-    return Image(base64.b64decode(b64))
+    return Image(data)
+
+# %% #d3f4091e
+@patch
+@asynccontextmanager
+async def screencast(self:CDP,
+    sid:str=None, # Session to stream
+    format:str='jpeg', # Frame format: 'jpeg' or 'png'
+    quality:int=76, # Compression quality 0-100 (for 'jpeg')
+    max_width:int=None, # Maximum frame width in pixels
+    max_height:int=None, # Maximum frame height in pixels
+    every_nth_frame:int=1, # Emit every nth compositor frame
+):
+    "Stream decoded screencast frame bytes, auto-acking each frame and stopping on exit"
+    qval = None if format == 'png' else quality
+    kw = {k:v for k,v in dict(format=format, quality=qval, maxWidth=max_width, maxHeight=max_height, everyNthFrame=every_nth_frame).items() if v is not None}
+    await self.page.enable(sid=sid)
+    async with self.on('Page.screencastFrame') as q:
+        await self.page.startScreencast(sid=sid, **kw)
+        async def _frames():
+            while True:
+                m = await q.get()
+                if sid is not None and m.get('sessionId') != sid: continue
+                await self.page.screencastFrameAck(sid=sid, sessionId=m['params']['sessionId'])
+                yield base64.b64decode(m['params']['data'])
+        try: yield _frames()
+        finally:
+            if self.is_open:
+                try: await self.page.stopScreencast(sid=sid)
+                except (RuntimeError, TimeoutError, websockets.ConnectionClosed): pass
 
 # %% #786aa6ef
 def _render(n, depth=0, max_depth=None):
@@ -1060,7 +1125,7 @@ async def type(self:CDP,
 @asynccontextmanager
 async def expect_navigation(self:CDP,
     sid:str=None, # Session whose top frame must navigate
-    wait:str|None='load', # 'load', 'idle', or None to stop after navigation begins
+    wait:str|None='load', # 'load', 'domcontentloaded', 'idle', or None to stop after navigation begins
     timeout:float=10, # Maximum seconds for the action and requested wait
     idle_ms:int=100, # Quiet time after load when `wait='idle'`
 ):
@@ -1074,14 +1139,15 @@ async def expect_navigation(self:CDP,
     ft = await self.page.getFrameTree(sid=sid)
     fid = ft['frame']['id']
     deadline = asyncio.get_event_loop().time() + timeout
-    async with self.on(*_nav_evs) as nq, self.on('Page.loadEventFired') as lq, self.on(*_ready_evs) as iq:
+    async with self.on(*_nav_evs) as nq, self.on(_wait_event(wait)) as lq, self.on(*_ready_evs) as iq:
         yield
         def _ours(m):
             p = m['params']
             nid = p['frame']['id'] if m['method'] == 'Page.frameNavigated' else p['frameId']
             return nid == fid
         nav = await _event_wait(nq, sid, deadline, _ours, 'navigation')
-        if wait is not None and nav['method'] == 'Page.frameNavigated': await _event_wait(lq, sid, deadline, noop, 'page load')
+        if wait is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
+            await _event_wait(lq, sid, deadline, noop, wait)
         if wait == 'idle': await self._idle_wait(iq, sid, deadline, idle_ms)
 
 @patch
@@ -1093,6 +1159,55 @@ async def click_and_wait(self:CDP,
 ):
     "Click with real pointer events and wait for its navigation"
     async with self.expect_navigation(sid=sid, **kwargs): await self.click(target, sid=sid)
+
+# %% #29dbffe9
+@patch
+async def url(self:CDP, sid:str=None)->str:
+    "Current URL of the page's top frame"
+    return (await self.page.getFrameTree(sid=sid))['frame']['url']
+
+@patch
+async def title(self:CDP, sid:str=None)->str:
+    "Current `document.title` of the page"
+    return await self.eval('document.title', sid=sid) or ''
+
+# %% #d09e0557
+@patch
+async def _go_history(self:CDP, delta:int, sid:str=None, wait:str|None='load', timeout:float=10, idle_ms:int=100)->bool:
+    _check_wait(wait)
+    h = await self.page.getNavigationHistory(sid=sid)
+    idx,entries = h['currentIndex'] + delta, h['entries']
+    if not (0 <= idx < len(entries)): return False
+    eid = entries[idx]['id']
+    if wait is None: await self.page.navigateToHistoryEntry(sid=sid, entryId=eid)
+    else:
+        async with self.expect_navigation(sid=sid, wait=wait, timeout=timeout, idle_ms=idle_ms):
+            await self.page.navigateToHistoryEntry(sid=sid, entryId=eid)
+    return True
+
+@patch
+@delegates(CDP.expect_navigation)
+async def go_back(self:CDP, sid:str=None, **kwargs)->bool:
+    "Navigate back one history entry; return False if already at the start"
+    return await self._go_history(-1, sid=sid, **kwargs)
+
+@patch
+@delegates(CDP.expect_navigation)
+async def go_forward(self:CDP, sid:str=None, **kwargs)->bool:
+    "Navigate forward one history entry; return False if already at the end"
+    return await self._go_history(1, sid=sid, **kwargs)
+
+@patch
+@delegates(CDP.expect_navigation)
+async def reload(self:CDP,
+    sid:str=None, # Session to reload
+    ignore_cache:bool=False, # Bypass browser cache?
+    wait:str|None='load', # 'load' (default), 'domcontentloaded', 'idle', or None
+    **kwargs
+):
+    "Reload the page and perform the requested wait"
+    if wait is None: return await self.page.reload(sid=sid, ignoreCache=ignore_cache)
+    async with self.expect_navigation(sid=sid, wait=wait, **kwargs): await self.page.reload(sid=sid, ignoreCache=ignore_cache)
 
 # %% #e7343b80
 @patch

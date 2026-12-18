@@ -4,7 +4,7 @@ The `connect` and extension transports drive your everyday browser. When you wan
 
 On macOS, `fastcdp-setup` builds a native Mach-O app bundle in `/Applications` (falling back to `~/Applications` if `/Applications` is not writable) with a full-resolution icon, ad-hoc signature, and LaunchServices and Spotlight registration. On launch, the wrapper maintains a versioned APFS clone of Chrome in `~/.cache/fastcdp/mac-apps` with the custom icon applied so Chrome's code signature and passkey entitlements stay intact across updates. On Linux it writes a `.desktop` entry and `hicolor` icon under `~/.local/share`. On Windows it creates a Start Menu `.lnk` shortcut with an `.ico` icon next to the profile.
 
-Disposable `CDP.testing()` sessions use a separately downloaded Chrome for Testing managed by `fastcdp-setup --install stable`. Installing a version updates `~/.cache/fastcdp/chrome-for-testing` without changing any desktop launcher or browser profile.
+Disposable `CDP.testing()` sessions use a separately downloaded Chrome for Testing managed by `fastcdp-setup --install stable`. Installing a version updates `~/.cache/fastcdp/chrome-for-testing` (or `FASTCDP_TESTING_DIR` when set) without changing any desktop launcher or browser profile.
 """
 # - order: 2
 # - title: Browser setup
@@ -232,7 +232,7 @@ $s.Save()'''
 
 """## Chrome for Testing
 
-Download and locate versioned Chrome for Testing builds under `~/.cache/fastcdp/chrome-for-testing`. Google's [download manifests](https://github.com/GoogleChromeLabs/chrome-for-testing#json-api-endpoints) publish native archives by release channel and exact version. Runtime lookup through `testing_chrome` is offline and does not consult `FASTCDP_CHROME`.
+Download and locate versioned Chrome for Testing builds under `~/.cache/fastcdp/chrome-for-testing` (or `FASTCDP_TESTING_DIR` when set). Google's [download manifests](https://github.com/GoogleChromeLabs/chrome-for-testing#json-api-endpoints) publish native archives by release channel and exact version. Runtime lookup through `testing_chrome` is offline and does not consult `FASTCDP_CHROME`.
 """
 
 _CFT = 'https://googlechromelabs.github.io/chrome-for-testing'
@@ -246,7 +246,17 @@ def _testing_platform():
     raise RuntimeError(f'Unsupported Chrome for Testing platform: {sys} {arch}')
 
 
-def _testing_root(): return Path.home()/'.cache/fastcdp/chrome-for-testing'/_testing_platform()
+def _testing_root():
+    """Base platform directory for Chrome for Testing (`$FASTCDP_TESTING_DIR` overrides).
+
+    ```{python}
+    from fastcore.test import test_eq
+    with modified_env(FASTCDP_TESTING_DIR='/opt/fastcdp/chrome-for-testing'):
+        test_eq(_testing_root(), Path('/opt/fastcdp/chrome-for-testing')/_testing_platform())
+    ```
+    """
+    base = Path(d).expanduser() if (d := os.environ.get('FASTCDP_TESTING_DIR')) else Path.home()/'.cache/fastcdp/chrome-for-testing'
+    return base/_testing_platform()
 
 
 def _testing_exe():
