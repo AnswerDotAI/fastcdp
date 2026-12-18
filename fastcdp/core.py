@@ -631,6 +631,17 @@ async def set_content(self:CDP, html:str, sid:str=None):
 
 # %% #2cea0ba8
 @patch
+async def set_viewport(self:CDP,
+    width:int, # Viewport width in CSS pixels
+    height:int, # Viewport height in CSS pixels
+    sid:str=None, # Session to resize
+    scale:float=1, # Device scale factor
+    mobile:bool=False, # Emulate a mobile viewport?
+):
+    "Set the emulated viewport dimensions for this page"
+    await self.emulation.setDeviceMetricsOverride(sid=sid, width=width, height=height, deviceScaleFactor=scale, mobile=mobile)
+
+@patch
 async def screenshot(self:CDP,
     sid:str=None, # Session to capture
     full:bool=False, # Capture the whole scrollable page instead of just the viewport?
@@ -946,6 +957,44 @@ async def _scroll_center(self:CDP, target:str|int|AXNode, sid:str=None):
     await self.scroll_to(bid, sid=sid)
     return await self._node_center(bid, sid)
 
+# %% #3065312a
+@patch
+async def mouse(self:CDP,
+    kind:str, # 'mouseMoved', 'mousePressed', 'mouseReleased', or 'mouseWheel'
+    x:float, # X coordinate in CSS pixels
+    y:float, # Y coordinate in CSS pixels
+    sid:str=None, # Session to send to
+    button:str='left', # Mouse button for press/release ('left', 'right', 'middle')
+    click_count:int=1, # Click count for press/release
+    modifiers:int=0, # Modifier bitmask (1=Alt, 2=Ctrl, 4=Meta, 8=Shift)
+    buttons:int=None, # Bitmask of currently pressed mouse buttons
+    dx:float=0, # Horizontal wheel delta for 'mouseWheel'
+    dy:float=0, # Vertical wheel delta for 'mouseWheel'
+):
+    "Dispatch one native CDP mouse event at viewport coordinates `(x, y)`"
+    kw = dict(sid=sid, type=kind, x=x, y=y, modifiers=modifiers)
+    if buttons is not None: kw['buttons'] = buttons
+    if kind in ('mousePressed', 'mouseReleased'): kw.update(button=button, clickCount=click_count)
+    elif kind == 'mouseWheel': kw.update(deltaX=dx, deltaY=dy)
+    await self.input.dispatchMouseEvent(**kw)
+
+@patch
+async def scroll(self:CDP,
+    dy:float=500, # Vertical scroll delta in pixels (positive scrolls down)
+    dx:float=0, # Horizontal scroll delta in pixels
+    x:float=None, # X coordinate in CSS pixels (viewport center if None)
+    y:float=None, # Y coordinate in CSS pixels (viewport center if None)
+    sid:str=None, # Session to scroll
+    modifiers:int=0, # Modifier bitmask (1=Alt, 2=Ctrl, 4=Meta, 8=Shift)
+):
+    "Scroll the viewport with a native mouse wheel event and wait for the scroll to composite"
+    if x is None or y is None:
+        cx,cy = await self.eval('[window.innerWidth/2, window.innerHeight/2]', sid=sid)
+        if x is None: x = cx
+        if y is None: y = cy
+    await self.mouse('mouseWheel', x, y, sid=sid, modifiers=modifiers, dx=dx, dy=dy)
+    await self.eval('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))', sid=sid)
+
 # %% #d3219598
 async def _bounded(action, name, timeout):
     try: return await asyncio.wait_for(action, timeout)
@@ -965,7 +1014,7 @@ async def _hover_center(self:CDP, target, sid:str=None):
             new_bid = await resolve()
             if new_bid == bid and pos == await self._node_center(bid, sid):
                 x,y = pos
-                await self.input.dispatchMouseEvent(sid=sid, type='mouseMoved', x=x, y=y)
+                await self.mouse('mouseMoved', x, y, sid=sid)
                 new_bid = await resolve()
                 if new_bid == bid and pos == await self._node_center(bid, sid): return pos
         except RuntimeError as e:
@@ -986,16 +1035,20 @@ async def hover(self:CDP,
 
 @patch
 async def click(self:CDP,
-    target:str|int|AXNode|Callable, # CSS selector, backend node id, `AXNode`, or async lookup
+    target:str|int|AXNode|tuple[float,float]|Callable, # CSS selector, backend node id, `AXNode`, `(x, y)` coordinates, or async lookup
     sid:str=None, # Session the node lives in
     timeout:float=5, # Maximum seconds for the whole click
     shift:bool=False, # Hold Shift during the click
+    button:str='left', # Mouse button ('left', 'right', 'middle')
 ):
     "Click with real mouse movement, hover, press and release; inspect the page before retrying a timeout"
     async def _click():
-        x,y = await self._hover_center(target, sid)
-        for t in ('mousePressed', 'mouseReleased'):
-            await self.input.dispatchMouseEvent(sid=sid, type=t, x=x, y=y, button='left', clickCount=1, modifiers=8 if shift else 0)
+        if isinstance(target, tuple):
+            x,y = target
+            await self.mouse('mouseMoved', x, y, sid=sid)
+        else: x,y = await self._hover_center(target, sid)
+        mods = 8 if shift else 0
+        for t in ('mousePressed', 'mouseReleased'): await self.mouse(t, x, y, sid=sid, button=button, modifiers=mods)
     await _bounded(_click(), 'click', timeout)
 
 # %% #bde15213
@@ -1045,6 +1098,14 @@ async def dom_click(self:CDP,
 
 # %% #f512a6f2
 @patch
+async def insert_text(self:CDP,
+    text:str, # Text to insert at the current focus
+    sid:str=None, # Session to insert into
+):
+    "Insert `text` natively at the current focus without key events"
+    await self.input.insertText(sid=sid, text=text)
+
+@patch
 async def fill_text(self:CDP,
     target:str|int|AXNode, # CSS selector, backend node id, or `AXNode` of the text control
     text:str, # Text to type into it
@@ -1052,7 +1113,7 @@ async def fill_text(self:CDP,
 ):
     "Focus and select a text control, then replace its contents with native text insertion, without key events"
     await self.js_node_run('this.focus(); this.select()', target, sid=sid)
-    await self.input.insertText(sid=sid, text=text)
+    await self.insert_text(text, sid=sid)
 
 # %% #90004cbf
 @patch
@@ -1077,31 +1138,47 @@ _keys = dict(
     ArrowRight=('ArrowRight',39,''), ArrowDown=('ArrowDown',40,''), Home=('Home',36,''),
     End=('End',35,''), PageUp=('PageUp',33,''), PageDown=('PageDown',34,''), **{' ': ('Space',32,' '), '-': ('Minus',189,'-'), '=': ('Equal',187,'='), '.': ('Period',190,'.'), ',': ('Comma',188,','), '/': ('Slash',191,'/'), ';': ('Semicolon',186,';')})
 _edit_cmds = dict(a='selectAll', c='copy', x='cut', v='paste', z='undo', y='redo')
+_mod_bits = dict(alt=1, option=1, ctrl=2, control=2, meta=4, cmd=4, command=4, shift=8)
+
+def _parse_chord(key, mod, modifiers):
+    if len(key) <= 1 or '+' not in key: return key, mod, modifiers
+    parts = key[:-2].split('+') if key.endswith('++') else key.split('+')[:-1]
+    key = '+' if key.endswith('++') else key.rsplit('+', 1)[1]
+    if not key: raise ValueError('missing key in chord')
+    for p in parts:
+        pl = p.strip().lower()
+        if pl == 'mod': mod = True
+        elif pl in _mod_bits: modifiers |= _mod_bits[pl]
+        else: raise ValueError(f'unknown modifier {p!r}')
+    return key, mod, modifiers
 
 @patch
 async def press(self:CDP,
-    key:str, # A single character, or a key name from `_keys` such as 'Enter'
+    key:str, # Character, key name (e.g. 'Enter', 'F5'), or chord such as 'Ctrl+a' or 'Mod+Shift+z'
     sid:str=None, # Session to send to
     ctrl:bool=False, # Hold Control
     shift:bool=False, # Hold Shift
     alt:bool=False, # Hold Alt/Option
     meta:bool=False, # Hold Meta/Command
     mod:bool=False, # Hold the platform primary modifier: Command on macOS, Control elsewhere
+    modifiers:int=0, # Extra CDP modifier bitmask (1=Alt, 2=Ctrl, 4=Meta, 8=Shift)
     down:bool=None, # None presses and releases; True sends only keyDown, False only keyUp, using the supplied modifier flags
 ):
     "Send a full native key press, or one key down/up event"
+    if not key: return
+    key,mod,modifiers = _parse_chord(key, mod, modifiers)
     if mod:
         if platform.system() == 'Darwin': meta = True
         else: ctrl = True
-    mods = alt*1 + ctrl*2 + meta*4 + shift*8
+    mods = modifiers | (alt*1 + ctrl*2 + meta*4 + shift*8)
+    kl = key.lower()
+    if mods & 4 and kl in _edit_cmds and platform.system() != 'Darwin': mods = (mods & ~4) | 2
     if key in _keys: code,vk,text = _keys[key]
-    elif len(key) == 1:
-        code = f'Key{key.upper()}' if key.isalpha() else f'Digit{key}' if key.isdigit() else ''
-        vk,text = (ord(key.upper()) if key.isalnum() else 0),key
-    else: raise ValueError(f"unknown key {key!r}; known: {', '.join(_keys)}")
+    elif len(key) == 1: code,vk,text = (f'Key{key.upper()}' if key.isalpha() else f'Digit{key}' if key.isdigit() else ''), (ord(key.upper()) if key.isalnum() else 0), key
+    else: code,vk,text = '',0,''
     if mods not in (0,8): text = ''
     kw = dict(sid=sid, modifiers=mods, key=key, code=code, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk)
-    cmds = [_edit_cmds[key]] if meta and key in _edit_cmds else []
+    cmds = [_edit_cmds[kl]] if (mods & 4) and not (mods & 8) and kl in _edit_cmds else []
     if down is not False: await self.input.dispatchKeyEvent(type='keyDown', text=text, commands=cmds, **kw)
     if down is not True: await self.input.dispatchKeyEvent(type='keyUp', **kw)
 
@@ -1121,6 +1198,11 @@ async def type(self:CDP,
     for ch in text.replace('\r\n', '\n').replace('\r', '\n'): await self.press('Enter' if ch == '\n' else ch, sid=sid)
 
 # %% #c126d3d4
+def _nav_url(m, fid):
+    p = m['params']
+    if m['method'] == 'Page.frameNavigated': return p['frame']['url'] if p['frame']['id'] == fid else None
+    return p['url'] if p['frameId'] == fid else None
+
 @patch
 @asynccontextmanager
 async def expect_navigation(self:CDP,
@@ -1141,11 +1223,7 @@ async def expect_navigation(self:CDP,
     deadline = asyncio.get_event_loop().time() + timeout
     async with self.on(*_nav_evs) as nq, self.on(_wait_event(wait)) as lq, self.on(*_ready_evs) as iq:
         yield
-        def _ours(m):
-            p = m['params']
-            nid = p['frame']['id'] if m['method'] == 'Page.frameNavigated' else p['frameId']
-            return nid == fid
-        nav = await _event_wait(nq, sid, deadline, _ours, 'navigation')
+        nav = await _event_wait(nq, sid, deadline, lambda m: _nav_url(m, fid) is not None, 'navigation')
         if wait is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
             await _event_wait(lq, sid, deadline, noop, wait)
         if wait == 'idle': await self._idle_wait(iq, sid, deadline, idle_ms)
@@ -1153,7 +1231,7 @@ async def expect_navigation(self:CDP,
 @patch
 @delegates(CDP.expect_navigation)
 async def click_and_wait(self:CDP,
-    target:str|int|AXNode|Callable, # CSS selector, backend node id, `AXNode`, or async lookup
+    target:str|int|AXNode|tuple[float,float]|Callable, # CSS selector, backend node id, `AXNode`, `(x, y)` coordinates, or async lookup
     sid:str=None, # Session the node lives in
     **kwargs
 ):
@@ -1170,6 +1248,22 @@ async def url(self:CDP, sid:str=None)->str:
 async def title(self:CDP, sid:str=None)->str:
     "Current `document.title` of the page"
     return await self.eval('document.title', sid=sid) or ''
+
+@patch
+@asynccontextmanager
+async def navigations(self:CDP,
+    sid:str=None, # Session whose top frame to watch
+):
+    "Stream top-frame URLs as the page navigates, including in-document history updates"
+    await self.page.enable(sid=sid)
+    fid = (await self.page.getFrameTree(sid=sid))['frame']['id']
+    async with self.on(*_nav_evs) as q:
+        async def _urls():
+            while self.is_open:
+                m = await q.get()
+                if sid is not None and m.get('sessionId') != sid: continue
+                if (u := _nav_url(m, fid)) is not None: yield u
+        yield _urls()
 
 # %% #d09e0557
 @patch
