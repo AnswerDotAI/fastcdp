@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastcdp"
-dynamic = ["version"]
 description = "Lightweight Chrome Debug Protocol (CDP) client for python"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +19,7 @@ dependencies = [
   "httpx",
   "fastcore>=2.2.23"
 ]
+version = "0.0.41"
 
 [project.optional-dependencies]
 dev = ["pyskills>=0.0.30"]
@@ -37,9 +37,6 @@ fastcdp = "fastcdp._modidx:d"
 fastcdp-setup = "fastcdp.setup:main"
 fastcdp-vitest-bridge = "fastcdp.vitest:bridge_main"
 
-
-[tool.setuptools.dynamic]
-version = {attr = "fastcdp.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["fastcdp", "fastcdp.*"]
