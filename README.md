@@ -24,15 +24,41 @@ $ pip install fastcdp
 from fastcdp import *
 ```
 
-Choose one of five connection methods. Read `doc(fastcdp.skill)` for browser-selection and ownership guidance, then the chosen method's full docs:
+Choose a connection method. Read `doc(fastcdp.skill)` for browser-selection and ownership guidance, then the chosen method's full docs:
 
 - `cdp = await CDP.launch()` starts or reuses Chrome with a separate automation profile. The default profile persists between runs.
 - `cdp = await CDP.connect()` attaches to an everyday Chrome with remote debugging enabled and the user's approval.
+- `cdp = await CDP.connect(wsconn=...)` attaches using an existing browser-level WebSocket URL.
 - `cdp = await CDP.remote()` attaches to a dedicated debug browser. `fastcdp-setup` creates a launcher for this configuration.
 - `cdp = await ExtCDP.listen()` waits for the [fastcdp-chrome](https://github.com/AnswerDotAI/fastcdp-chrome) extension in the requested browser.
 - `async with CDP.testing(headless=True) as cdp:` owns a disposable Chrome for Testing and temporary profile. Install it once with `fastcdp-setup --install stable`; the context closes the browser and removes the profile when finished. It leaves your installed Chrome and CDP Chrome setup untouched.
 
-This walkthrough uses `connect`:
+### Connect to a hosted Chrome browser
+
+Use `CDP.connect(wsconn=...)` when a service gives you the complete browser-level WebSocket URL. Pass the address unchanged, including its path and query string. The service may use them for authentication, so store the URL in an environment variable and keep it out of logs. For an example of a service that issues a browser-level WSS URL, see the [Cloudbrowser connection guide](https://cloudbrowser.tv/docs/connections).
+
+[`CDP.remote()`](https://AnswerDotAI.github.io/fastcdp/core.html#cdp.remote) discovers an endpoint through a local HTTP debugging port. With `wsconn`, FastCDP opens the supplied WebSocket directly. Call `close()` when you finish inspecting the session to leave Chrome and its tabs running.
+
+```python
+import asyncio
+import os
+
+from fastcdp import CDP
+
+
+async def main():
+    cdp = await CDP.connect(wsconn=os.environ["CDP_WS_URL"])
+    try:
+        pages = await cdp.pages
+        print(f"{len(pages)} open tabs")
+    finally:
+        await cdp.close()
+
+
+asyncio.run(main())
+```
+
+### Connect to your everyday Chrome
 
 In Chrome 146 or later, open `chrome://inspect/#remote-debugging` and enable "Allow remote debugging for this browser instance":
 
