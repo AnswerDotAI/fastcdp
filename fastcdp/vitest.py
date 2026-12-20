@@ -80,23 +80,16 @@ async def run(self:Vitest,
                 f'--outputFile={report}', *filters, cwd=self.root, env=run_env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
             comm = asyncio.create_task(self._proc.communicate())
-            try:
-                out,_ = await asyncio.wait_for(asyncio.shield(comm), timeout)
-                self.output = out.decode()
-                if not report.exists(): raise RuntimeError(self.output)
-                data = report.read_json()
-                data['returncode'] = self._proc.returncode
-                data['success'] = bool(data.get('success')) and self._proc.returncode == 0
-                return dict2obj(data)
+            try: await asyncio.wait_for(asyncio.shield(comm), timeout)
             finally:
-                if self._proc.returncode is None:
-                    self._proc.terminate()
-                    try: await asyncio.wait_for(self._proc.wait(), 5)
-                    except TimeoutError:
-                        self._proc.kill()
-                        await self._proc.wait()
+                await stop_proc(self._proc, grace=5)
                 out,_ = await comm
                 self.output = out.decode()
+            if not report.exists(): raise RuntimeError(self.output)
+            data = report.read_json()
+            data['returncode'] = self._proc.returncode
+            data['success'] = bool(data.get('success')) and self._proc.returncode == 0
+            return dict2obj(data)
     finally:
         self._proc = None
         pump.cancel()

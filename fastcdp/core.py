@@ -191,15 +191,6 @@ def chrome_bin():
     except FileNotFoundError: raise FileNotFoundError('No Chrome or Chromium found; run fastcdp-setup --install stable or set FASTCDP_CHROME') from None
 
 # %% #a4a89507
-async def _stop_chrome(proc):
-    if proc.returncode is not None: return
-    try: proc.terminate()
-    except ProcessLookupError: pass
-    try: await asyncio.wait_for(proc.wait(), 5)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
-
 def _chrome_flags(d, headless=False, window_size=None, args=None):
     flags = [f'--user-data-dir={d}', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check']
     if headless: flags.append('--headless=new')
@@ -261,7 +252,7 @@ async def launch(cls:CDP,
         self.proc,self.port = proc, int(ci.split('/', 1)[0])
         return self
     except BaseException:
-        await _stop_chrome(proc)
+        await stop_proc(proc, grace=5)
         raise
 
 # %% #7055c385
@@ -296,7 +287,7 @@ async def testing(cls:CDP,
                 if cdp.is_open: await asyncio.wait_for(cdp.quit(), 5)
             except (TimeoutError, websockets.ConnectionClosed): pass
             finally:
-                await _stop_chrome(cdp.proc)
+                await stop_proc(cdp.proc, grace=5)
                 await cdp.close()
 
 # %% #1e09344e

@@ -17,7 +17,7 @@ classifiers = [
 dependencies = [
   "websockets",
   "httpx",
-  "fastcore>=2.2.23"
+  "fastcore>=2.3.27"
 ]
 version = "0.0.41"
 
