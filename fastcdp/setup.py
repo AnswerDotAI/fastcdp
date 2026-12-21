@@ -259,8 +259,7 @@ def _testing_root():
     return base/_testing_platform()
 
 
-def _testing_exe():
-    plat = _testing_platform()
+def _testing_exe(plat):
     exe = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing' if plat.startswith('mac-') else (
         'chrome.exe' if plat.startswith('win') else 'chrome')
     return Path(f'chrome-{plat}')/exe
@@ -286,7 +285,7 @@ def testing_chrome(
     root = _testing_root()
     if version is None and (root/'current').is_file(): version = (root/'current').read_text().strip()
     if version is not None:
-        chrome = root/_chrome_version(version)/_testing_exe()
+        chrome = root/_chrome_version(version)/_testing_exe(root.name)
         if chrome.is_file(): return chrome
     raise FileNotFoundError(f'Chrome for Testing is not installed; run fastcdp-setup --install {version or "stable"}')
 
@@ -328,31 +327,33 @@ def install_chrome(
     if not channel: _chrome_version(version)
     root = _testing_root()
     root.mkdir(parents=True, exist_ok=True)
-    with httpx.Client(timeout=60, follow_redirects=True) as client, TemporaryDirectory(prefix='.install-', dir=root) as tmp:
-        if channel or not (root/version/_testing_exe()).is_file():
-            manifest = 'last-known-good-versions-with-downloads' if channel else version
-            response = client.get(f'{_CFT}/{manifest}.json')
-            response.raise_for_status()
-            release = response.json()
-            if channel: release = release['channels'][channel]
-            version = _chrome_version(release['version'])
-            asset = first(a for a in release['downloads']['chrome'] if a['platform'] == _testing_platform())
-            if not asset: raise RuntimeError(f'Chrome {version} has no {_testing_platform()} build')
-            dest = root/version
-            if not (dest/_testing_exe()).is_file():
-                archive,unpacked = Path(tmp)/'chrome.zip',Path(tmp)/'unpacked'
-                with client.stream('GET', asset['url']) as response, archive.open('wb') as f:
-                    response.raise_for_status()
-                    for chunk in response.iter_bytes(): f.write(chunk)
-                _extract_chrome(archive, unpacked)
-                if not (unpacked/_testing_exe()).is_file(): raise RuntimeError('Chrome archive has no browser executable')
-                unpacked.rename(dest)
-        chrome = root/version/_testing_exe()
+    exe = _testing_exe(root.name)
+    with TemporaryDirectory(prefix='.install-', dir=root) as tmp:
+        tmp = Path(tmp)
+        if channel or not (root/version/exe).is_file(): version = _download(root, tmp, exe, channel, version)
+        chrome = root/version/exe
         if with_deps: _chrome_deps(chrome)
-        selected = Path(tmp)/'current'
+        selected = tmp/'current'
         selected.write_text(version)
         selected.replace(root/'current')
     return chrome
+
+def _download(root, tmp, exe, channel, version):
+    manifest = 'last-known-good-versions-with-downloads' if channel else version
+    with httpx.Client(timeout=60, follow_redirects=True) as client:
+        release = client.get(f'{_CFT}/{manifest}.json').raise_for_status().json()
+        if channel: release = release['channels'][channel]
+        version = _chrome_version(release['version'])
+        asset = first(a for a in release['downloads']['chrome'] if a['platform']==root.name)
+        if not asset: raise RuntimeError(f'Chrome {version} has no {root.name} build')
+        if (root/version/exe).is_file(): return version
+        archive,unpacked = tmp/'chrome.zip',tmp/'unpacked'
+        with client.stream('GET', asset['url']) as response, archive.open('wb') as f:
+            for chunk in response.raise_for_status().iter_bytes(): f.write(chunk)
+    _extract_chrome(archive, unpacked)
+    if not (unpacked/exe).is_file(): raise RuntimeError('Chrome archive has no browser executable')
+    unpacked.rename(root/version)
+    return version
 
 
 """## CLI entry point

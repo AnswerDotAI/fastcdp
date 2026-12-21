@@ -41,7 +41,7 @@ class Vitest:
         hidden:bool=True, # Hide the test tab from the tab strip; False opens a background tab without focusing it
     ):
         self.root,self.cdp,self._owned,self.hidden = Path(root).resolve(),cdp,cdp is None,hidden
-        self.page,self._proc = None,None
+        self.page,self._running = None,asyncio.Lock()
 
     async def __aenter__(self):
         if self.cdp is None: self.cdp = await CDP.remote()
@@ -51,8 +51,25 @@ class Vitest:
 
     async def close(self):
         "Close the owned test tab and connection, leaving Chrome running."
-        if self.page: await self.page.close()
-        if self._owned and self.cdp: await self.cdp.close()
+        try:
+            if self.page: await self.page.close()
+        finally:
+            self.page = None
+            if self._owned and self.cdp:
+                await self.cdp.close()
+                self.cdp = None
+
+    @contextlib.asynccontextmanager
+    async def _bridge(self):
+        if self.cdp is None: self.cdp = await CDP.remote()
+        token = secrets.token_urlsafe()
+        chan = await ExtChannel.listen(port=0, token=token)
+        pump = asyncio.create_task(self._commands(chan))
+        try: yield f'ws://127.0.0.1:{chan.port}/?token={token}'
+        finally:
+            pump.cancel()
+            await chan.close()
+            with contextlib.suppress(asyncio.CancelledError): await pump
     async def _commands(self, chan):
         while True:
             msg = await chan.events.get()
@@ -67,34 +84,25 @@ async def run(self:Vitest,
     timeout:float=60, # Seconds to wait for `vp test`; shutdown gets another five seconds
 ):
     "Return structured Vitest results, including failed assertions and nonzero exit status."
-    if self._proc is not None: raise RuntimeError('A Vitest run is already active')
-    if self.cdp is None: self.cdp = await CDP.remote()
-    token = secrets.token_urlsafe()
-    chan = await ExtChannel.listen(port=0, token=token)
-    pump = asyncio.create_task(self._commands(chan))
-    try:
+    if self._running.locked(): raise RuntimeError('A Vitest run is already active')
+    async with self._running, self._bridge() as url:
         with TemporaryDirectory(prefix='fastcdp-vitest-') as tmp:
             report = Path(tmp)/'results.json'
-            run_env = {**os.environ, **(env or {}), 'FASTCDP_VITEST': f'ws://127.0.0.1:{chan.port}/?token={token}'}
-            self._proc = await asyncio.create_subprocess_exec('vp', 'test', '--reporter=default', '--reporter=json',
+            run_env = {**os.environ, **(env or {}), 'FASTCDP_VITEST': url}
+            proc = await asyncio.create_subprocess_exec('vp', 'test', '--reporter=default', '--reporter=json',
                 f'--outputFile={report}', *filters, cwd=self.root, env=run_env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            comm = asyncio.create_task(self._proc.communicate())
+            comm = asyncio.create_task(proc.communicate())
             try: await asyncio.wait_for(asyncio.shield(comm), timeout)
             finally:
-                await stop_proc(self._proc, grace=5)
+                await stop_proc(proc, grace=5)
                 out,_ = await comm
                 self.output = out.decode()
             if not report.exists(): raise RuntimeError(self.output)
             data = report.read_json()
-            data['returncode'] = self._proc.returncode
-            data['success'] = bool(data.get('success')) and self._proc.returncode == 0
+            data['returncode'] = proc.returncode
+            data['success'] = bool(data.get('success')) and proc.returncode == 0
             return dict2obj(data)
-    finally:
-        self._proc = None
-        pump.cancel()
-        with contextlib.suppress(asyncio.CancelledError): await pump
-        await chan.close()
 
 # %% #ba639336
 @patch
@@ -115,25 +123,24 @@ async def _node(self:Vitest, msg, target):
 # %% #60d5caab
 @patch
 async def _keyboard(self:Vitest, actions, unreleased=(), auto_close=False):
-    modifiers = ('Alt','Control','Meta','Shift')
     pressed = set(unreleased)
-    p = self.page
     def flags(): return dict(alt='Alt' in pressed, ctrl='Control' in pressed, meta='Meta' in pressed, shift='Shift' in pressed)
     async def modifier(key, down):
         if down: pressed.add(key)
         else: pressed.discard(key)
-        await p.press(key, down=down, **flags())
+        await self.page.press(key, down=down, **flags())
+
     for a in actions:
         key = a['keyDef']['key']
-        if key in ('\n','\r'): key = 'Enter'
-        if key in modifiers:
+        if key in ('Alt','Control','Meta','Shift'):
             if key in pressed: await modifier(key, False)
-            if not a['releasePrevious']:
-                await modifier(key, True)
-                if a['releaseSelf']: await modifier(key, False)
+            if a['releasePrevious']: continue
+            await modifier(key, True)
+            if a['releaseSelf']: await modifier(key, False)
             continue
         if not a['releaseSelf'] or a['releasePrevious']: raise ValueError('Holding non-modifier keys is not supported')
-        for _ in range(a['repeat']): await p.press(key, **flags())
+        if key in ('\n','\r'): key = 'Enter'
+        for _ in range(a['repeat']): await self.page.press(key, **flags())
     if auto_close:
         for key in tuple(pressed): await modifier(key, False)
     return dict(unreleased=list(pressed))
@@ -177,10 +184,7 @@ async def _serve_bridge(port:int):
         with contextlib.suppress(NotImplementedError): loop.add_signal_handler(sig, stop.set)
     vt = Vitest()
     vt.cdp = await CDP.remote(port)
-    async with vt:
-        token = secrets.token_urlsafe()
-        chan = await ExtChannel.listen(port=0, token=token)
-        pump = asyncio.create_task(vt._commands(chan))
+    async with vt, vt._bridge() as url:
         fd = None
         def _on_stdin():
             nonlocal fd
@@ -196,13 +200,10 @@ async def _serve_bridge(port:int):
                 loop.add_reader(fd, _on_stdin)
             except (AttributeError, OSError, NotImplementedError): fd = None
         try:
-            print(f'ws://127.0.0.1:{chan.port}/?token={token}', flush=True)
+            print(url, flush=True)
             await stop.wait()
         finally:
             if fd is not None: loop.remove_reader(fd)
-            pump.cancel()
-            with contextlib.suppress(asyncio.CancelledError): await pump
-            await chan.close()
 
 # %% #11dc58f0
 @call_parse

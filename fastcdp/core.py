@@ -37,15 +37,12 @@ _cdp_domains = _bp['domains'] + _jp['domains']
 def cdp_search(q:str):
     "Search CDP domains and commands by name or description"
     q = q.lower()
-    res = []
-    for d in _cdp_domains:
-        for cmd in d.get('commands', []):
-            desc = cmd.get('description', '')
-            if q in cmd['name'].lower() or q in desc.lower(): res.append(f"{d['domain']}.{cmd['name']}: {desc[:120]}")
-        for evt in d.get('events', []):
-            desc = evt.get('description', '')
-            if q in evt['name'].lower() or q in desc.lower(): res.append(f"  evt {d['domain']}.{evt['name']}: {desc[:120]}")
-    return '\n'.join(res)
+    def hits(domain):
+        for kind,prefix in [('commands',''), ('events','  evt ')]:
+            for item in domain.get(kind, []):
+                name,desc = item['name'],item.get('description', '')
+                if q in name.lower() or q in desc.lower(): yield f"{prefix}{domain['domain']}.{name}: {desc[:120]}"
+    return '\n'.join(line for domain in _cdp_domains for line in hits(domain))
 
 # %% #65ed8e9a
 def _lower1(s): return s[0].lower() + s[1:]
@@ -68,8 +65,7 @@ def cdp_conninfo(
         f = first(Path.home()/p for p in paths if (Path.home()/p).exists())
         if not f: raise FileNotFoundError('No Chrome or Chromium DevToolsActivePort found')
         p = f.read_text()
-    lines = p.strip().split('\n')
-    return ''.join(lines[:2])
+    return ''.join(p.strip().splitlines()[:2])
 
 # %% #48f443ee
 class CDP:
@@ -191,7 +187,7 @@ def chrome_bin():
     except FileNotFoundError: raise FileNotFoundError('No Chrome or Chromium found; run fastcdp-setup --install stable or set FASTCDP_CHROME') from None
 
 # %% #a4a89507
-def _chrome_flags(d, headless=False, window_size=None, args=None):
+def _chrome_flags(d, headless, window_size, args):
     flags = [f'--user-data-dir={d}', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check']
     if headless: flags.append('--headless=new')
     if window_size: flags.append(f'--window-size={window_size[0]},{window_size[1]}')
@@ -443,11 +439,11 @@ class Page:
         if name.startswith('_') or inspect.isdatadescriptor(inspect.getattr_static(self.cdp, name, None)): raise AttributeError(name)
         o = getattr(self.cdp, name)
         if isinstance(o, CDPDomain): return PageDomain(self.sid, o)
-        if not callable(o) or 'sid' not in inspect.signature(o).parameters: raise AttributeError(name)
+        if not callable(o) or 'sid' not in (params := inspect.signature(o).parameters): raise AttributeError(name)
         kw0 = dict(sid=self.sid)
-        if self.frame_id and 'frame_id' in inspect.signature(o).parameters: kw0['frame_id'] = self.frame_id
-        if not inspect.iscoroutinefunction(o): return splice_sig(lambda *a, **kw: o(*a, **{**kw0, **kw}), o, 'sid')
-        async def _f(*a, **kw): return await o(*a, **{**kw0, **kw})
+        if self.frame_id and 'frame_id' in params: kw0['frame_id'] = self.frame_id
+        if not inspect.iscoroutinefunction(o): return splice_sig(lambda *a, **kw: o(*a, **(kw0|kw)), o, 'sid')
+        async def _f(*a, **kw): return await o(*a, **(kw0|kw))
         return splice_sig(_f, o, 'sid')
 
     def __dir__(self):
@@ -556,7 +552,11 @@ def _check_wait(wait):
     if wait not in (None, 'domcontentloaded', 'load', 'idle'): raise ValueError("wait must be 'domcontentloaded', 'load', 'idle', or None")
 
 
-def _wait_event(wait): return 'Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired'
+async def _enable_navigation(cdp, sid, wait):
+    _check_wait(wait)
+    await cdp.page.enable(sid=sid)
+    if wait == 'idle': await cdp.network.enable(sid=sid)
+    return 'Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired'
 
 
 async def _event_wait(q, sid, deadline, pred, what):
@@ -576,10 +576,9 @@ async def _idle_wait(self:CDP, q, sid, deadline, idle_ms):
         now = clock()
         if not live and now >= quiet_at: return
         if now >= deadline: raise TimeoutError(f'Timed out waiting for network idle ({len(live)} requests in flight)')
-        try: m = await asyncio.wait_for(q.get(), min(deadline, quiet_at if not live else deadline)-now)
-        except asyncio.TimeoutError as e:
-            if not live and clock() >= quiet_at: return
-            raise TimeoutError(f'Timed out waiting for network idle ({len(live)} requests in flight)') from e
+        until = deadline if live else min(deadline, quiet_at)
+        try: m = await asyncio.wait_for(q.get(), until-now)
+        except TimeoutError: continue  # Recheck both deadlines.
         if sid is not None and m.get('sessionId') != sid: continue
         p = m['params']
         if m['method'] == 'Network.requestWillBeSent':
@@ -600,11 +599,9 @@ async def goto(self:CDP,
 
     `domcontentloaded` waits for initial HTML parsing; `load` waits for document load; `idle` also waits for initial network activity to settle. None guarantees application-specific readiness. Use a content wait for in-place UI updates. `wait=None` skips navigation waiting.
     """
-    _check_wait(wait)
-    await self.page.enable(sid=sid)
-    if wait == 'idle': await self.network.enable(sid=sid)
-    deadline = asyncio.get_event_loop().time() + timeout
-    async with self.on(_wait_event(wait)) as lq, self.on(*_ready_evs) as iq:
+    event = await _enable_navigation(self, sid, wait)
+    deadline = asyncio.get_running_loop().time() + timeout
+    async with self.on(event) as lq, self.on(*_ready_evs) as iq:
         r = await self.page.navigate(sid=sid, url=url)
         if isinstance(r, dict) and (err := r.get('errorText')): raise RuntimeError(f'navigate {url[:100]}: {err}')
         if wait is not None and isinstance(r, dict) and r.get('loaderId'): await _event_wait(lq, sid, deadline, noop, wait)
@@ -678,7 +675,7 @@ async def screencast(self:CDP,
                 except (RuntimeError, TimeoutError, websockets.ConnectionClosed): pass
 
 # %% #786aa6ef
-def _render(n, depth=0, max_depth=None):
+def _render(n, depth, max_depth=None):
     "Markdown lines for `n`'s subtree; `max_depth` elides deeper levels with `…`"
     pre = '  ' * depth
     ps = ''.join(f' `{k}={v}`' for k,v in n.props.items() if v not in (False, None, '', 'false'))
@@ -710,34 +707,20 @@ class AXTree(AXNode):
 # %% #ce180f22
 def _simplify(node):
     node.children = [n for c in node.children for n in _simplify(c)]
-    if node.role in ('none', 'generic', 'paragraph') and not node.name:
-        if not node.children: return []
-        return node.children  # splice children up
+    if node.role in ('none', 'generic', 'paragraph') and not node.name: return node.children
+    for c in node.children: c.parent = node
     return [node]
-
-def _set_parents(node):
-    for c in node.children:
-        c.parent = node
-        _set_parents(c)
 
 # %% #e4a0a6f4
 def build_ax_tree(nodes:list):
     "Build AXNode tree from flat CDP accessibility node list"
-    by_id = {}
-    for raw in nodes:
-        n = AXNode(raw)
-        by_id[n.node_id] = n
-    for raw in nodes:
-        parent = by_id.get(raw.get('nodeId'))
-        for cid in raw.get('childIds', []):
-            if (child := by_id.get(cid)): parent.children.append(child)
     if not nodes: return
-    root = by_id.get(nodes[0]['nodeId'])
-    if not (result := _simplify(root)): return None
-    result = result[0]
-    result.__class__ = AXTree
-    _set_parents(result)
-    return result
+    by_id = {n.node_id:n for n in map(AXNode, nodes)}
+    for n in by_id.values():
+        n.children = [by_id[i] for i in n._raw.get('childIds', []) if i in by_id]
+    if root := first(_simplify(by_id[nodes[0]['nodeId']])):
+        root.__class__ = AXTree
+        return root
 
 # %% #2a418b3b
 @patch
@@ -757,9 +740,11 @@ async def ax_tree(self:CDP,
 def _ax_nodes(node, role, name, exact, within, pred):
     if within is not None: node = node.find(within) if isinstance(within, str) else node.find(*within, exact=True)
     if node is None: return
-    matches = name is None or (node.name.strip() == name.strip() if exact else name in node.name)
-    if (not role or role == node.role) and matches and (pred is None or pred(node)): yield node
-    for child in node.children: yield from _ax_nodes(child, role, name, exact, None, pred)
+    def walk(n):
+        match = name is None or (n.name.strip() == name.strip() if exact else name in n.name)
+        if (not role or role==n.role) and match and (pred is None or pred(n)): yield n
+        for child in n.children: yield from walk(child)
+    yield from walk(node)
 
 @patch
 def find(self:AXNode,
@@ -839,13 +824,9 @@ def grep(self:AXNode,
 )->AXMatches:
     "Regex-search descendant names, for orientation: hits carry ids and ancestor paths"
     rx = re.compile(pattern, re.I if ignore_case else 0)
-    res = AXMatches()
-    def go(n):
-        if len(res) >= max_results: return
-        if n.role != 'InlineTextBox' and (not role or n.role == role) and rx.search(n.name): res.append(n)
-        for c in n.children: go(c)
-    go(self)
-    return res
+    def matches(n): return n.role != 'InlineTextBox' and rx.search(n.name)
+    nodes = _ax_nodes(self, role, None, False, None, matches)
+    return AXMatches(itertools.islice(nodes, max(0, max_results)))
 
 # %% #d93281e3
 @patch
@@ -1043,7 +1024,7 @@ async def click(self:CDP,
     await _bounded(_click(), 'click', timeout)
 
 # %% #bde15213
-async def _ax_id(cdp, role, name, sid, frame_id, exact, within, pred=None):
+async def _ax_id(cdp, role, name, sid, frame_id, exact, within, pred):
     root = await cdp.ax_tree(sid=sid, frame_id=frame_id)
     bid = root.find_id(role, name, exact=exact, within=within, pred=pred)
     if bid is None: raise ValueError(f'No accessibility node matching role={role!r}, name={name!r}')
@@ -1133,10 +1114,9 @@ _mod_bits = dict(alt=1, option=1, ctrl=2, control=2, meta=4, cmd=4, command=4, s
 
 def _parse_chord(key, mod, modifiers):
     if len(key) <= 1 or '+' not in key: return key, mod, modifiers
-    parts = key[:-2].split('+') if key.endswith('++') else key.split('+')[:-1]
-    key = '+' if key.endswith('++') else key.rsplit('+', 1)[1]
+    prefix,key = (key[:-2], '+') if key.endswith('++') else key.rsplit('+', 1)
     if not key: raise ValueError('missing key in chord')
-    for p in parts:
+    for p in prefix.split('+'):
         pl = p.strip().lower()
         if pl == 'mod': mod = True
         elif pl in _mod_bits: modifiers |= _mod_bits[pl]
@@ -1158,15 +1138,15 @@ async def press(self:CDP,
     "Send a full native key press, or one key down/up event"
     if not key: return
     key,mod,modifiers = _parse_chord(key, mod, modifiers)
-    if mod:
-        if platform.system() == 'Darwin': meta = True
-        else: ctrl = True
+    mac = platform.system() == 'Darwin'
+    if mod: modifiers |= 4 if mac else 2
     mods = modifiers | (alt*1 + ctrl*2 + meta*4 + shift*8)
     kl = key.lower()
-    if mods & 4 and kl in _edit_cmds and platform.system() != 'Darwin': mods = (mods & ~4) | 2
+    if mods & 4 and kl in _edit_cmds and not mac: mods = (mods & ~4) | 2
     if key in _keys: code,vk,text = _keys[key]
-    elif len(key) == 1: code,vk,text = (f'Key{key.upper()}' if key.isalpha() else f'Digit{key}' if key.isdigit() else ''), (ord(key.upper()) if key.isalnum() else 0), key
-    else: code,vk,text = '',0,''
+    elif len(key)==1 and key.isascii() and key.isalnum():
+        code,vk,text = ('Key' if key.isalpha() else 'Digit')+key.upper(), ord(key.upper()), key
+    else: code,vk,text = '',0,key if len(key)==1 else ''
     if mods not in (0,8): text = ''
     kw = dict(sid=sid, modifiers=mods, key=key, code=code, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk)
     cmds = [_edit_cmds[kl]] if (mods & 4) and not (mods & 8) and kl in _edit_cmds else []
@@ -1208,13 +1188,10 @@ async def expect_navigation(self:CDP,
 
     Put the action inside `async with page.expect_navigation():`. On exit, perform the requested wait. In-place updates need content waits instead. Starting this context after the action can miss its events.
     """
-    _check_wait(wait)
-    await self.page.enable(sid=sid)
-    if wait == 'idle': await self.network.enable(sid=sid)
-    ft = await self.page.getFrameTree(sid=sid)
-    fid = ft['frame']['id']
-    deadline = asyncio.get_event_loop().time() + timeout
-    async with self.on(*_nav_evs) as nq, self.on(_wait_event(wait)) as lq, self.on(*_ready_evs) as iq:
+    event = await _enable_navigation(self, sid, wait)
+    fid = (await self.page.getFrameTree(sid=sid))['frame']['id']
+    deadline = asyncio.get_running_loop().time() + timeout
+    async with self.on(*_nav_evs) as nq, self.on(event) as lq, self.on(*_ready_evs) as iq:
         yield
         nav = await _event_wait(nq, sid, deadline, lambda m: _nav_url(m, fid) is not None, 'navigation')
         if wait is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
