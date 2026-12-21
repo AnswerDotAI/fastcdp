@@ -97,8 +97,12 @@ class ExtCDP(CDP):
     ):
         "Listen on `port` and return a CDP connection when an extension connects."
         chan = await ExtChannel.listen(port=port, token=token)
-        await chan.wait_peer(timeout)
-        return await cls.connect(chan, debug=debug)
+        try:
+            await chan.wait_peer(timeout)
+            return await cls.connect(chan, debug=debug)
+        except BaseException:
+            await chan.close()
+            raise
 
     async def _pump_events(self):
         while True:
