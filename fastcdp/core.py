@@ -6,8 +6,8 @@ Docs: https://AnswerDotAI.github.io/fastcdp/core.md"""
 
 # %% auto #0
 __all__ = ['cdp_search', 'cdp_conninfo', 'CDP', 'chrome_bin', 'Targets', 'CDPMethod', 'CDPDomain', 'PageDomain', 'Page', 'AXNode',
-           'AXTree', 'build_ax_tree', 'AXView', 'AXMatches', 'MatchedStyles', 'WSFrame', 'WSFrames', 'Rung', 'Rungs',
-           'cdp_yolo']
+           'AXTree', 'build_ax_tree', 'AXView', 'AXMatches', 'MatchedStyles', 'AXScope', 'WSFrame', 'WSFrames', 'Rung',
+           'Rungs', 'cdp_yolo']
 
 # %% #34dc06ce
 from fastcore.utils import *
@@ -737,11 +737,11 @@ async def ax_tree(self:CDP,
     return build_ax_tree(await self.accessibility.getFullAXTree(sid=sid, **kwargs))
 
 # %% #92b49b0c
-def _ax_nodes(node, role, name, exact, within, pred):
-    if within is not None: node = node.find(within) if isinstance(within, str) else node.find(*within, exact=True)
+def _ax_nodes(node, role, name, within, pred):
+    if within is not None: node = node.find(within) if isinstance(within, str) else node.find(*within)
     if node is None: return
     def walk(n):
-        match = name is None or (n.name.strip() == name.strip() if exact else name in n.name)
+        match = name is None or (name.search(n.name) if isinstance(name, re.Pattern) else n.name.strip() == name.strip())
         if (not role or role==n.role) and match and (pred is None or pred(n)): yield n
         for child in n.children: yield from walk(child)
     yield from walk(node)
@@ -749,36 +749,33 @@ def _ax_nodes(node, role, name, exact, within, pred):
 @patch
 def find(self:AXNode,
     role:str=None, # Accessibility role to match exactly, e.g. 'button'
-    name:str=None, # Case-sensitive accessible name substring
-    exact:bool=False, # Compare names after trimming outer whitespace, without changing case or interior whitespace
-    within:str|tuple[str,str]=None, # Search inside the first matching role or exact (role, name) subtree
+    name:str|re.Pattern=None, # Exact name ignoring outer whitespace, or a compiled regex to search the name
+    within:str|tuple[str,str|re.Pattern]=None, # Search the first subtree matching this role or (role, name)
     pred:callable=None, # Extra test a matching node must pass, e.g. `lambda n: not n.props.get('disabled')`
 ):
     "Find the first matching node, including this node"
-    return next(_ax_nodes(self, role, name, exact, within, pred), None)
+    return next(_ax_nodes(self, role, name, within, pred), None)
 
 @patch
 def find_id(self:AXNode,
     role:str=None, # Accessibility role to match exactly, e.g. 'button'
-    name:str=None, # Case-sensitive accessible name substring
-    exact:bool=False, # Compare names after trimming outer whitespace, without changing case or interior whitespace
-    within:str|tuple[str,str]=None, # Search inside the first matching role or exact (role, name) subtree
+    name:str|re.Pattern=None, # Exact name ignoring outer whitespace, or a compiled regex to search the name
+    within:str|tuple[str,str|re.Pattern]=None, # Search the first subtree matching this role or (role, name)
     pred:callable=None, # Extra test a matching node must pass, e.g. `lambda n: not n.props.get('disabled')`
 )->int: # The backend node id, for `click`, `fill_text` and friends; None if no match
     "Find the first matching node and return its backend id"
-    res = self.find(role, name, exact, within, pred)
+    res = self.find(role, name, within, pred)
     return res.backend_id if res else None
 
 @patch
 def find_all(self:AXNode,
     role:str=None, # Accessibility role to match exactly, e.g. 'button'
-    name:str=None, # Case-sensitive accessible name substring
-    exact:bool=False, # Compare names after trimming outer whitespace, without changing case or interior whitespace
-    within:str|tuple[str,str]=None, # Search inside the first matching role or exact (role, name) subtree
+    name:str|re.Pattern=None, # Exact name ignoring outer whitespace, or a compiled regex to search the name
+    within:str|tuple[str,str|re.Pattern]=None, # Search the first subtree matching this role or (role, name)
     pred:callable=None, # Extra test a matching node must pass, e.g. `lambda n: not n.props.get('disabled')`
 ):
     "Find every matching node, including this node"
-    return list(_ax_nodes(self, role, name, exact, within, pred))
+    return list(_ax_nodes(self, role, name, within, pred))
 
 # %% #60c26818
 @patch
@@ -824,8 +821,7 @@ def grep(self:AXNode,
 )->AXMatches:
     "Regex-search descendant names, for orientation: hits carry ids and ancestor paths"
     rx = re.compile(pattern, re.I if ignore_case else 0)
-    def matches(n): return n.role != 'InlineTextBox' and rx.search(n.name)
-    nodes = _ax_nodes(self, role, None, False, None, matches)
+    nodes = _ax_nodes(self, role, rx, None, lambda n: n.role != 'InlineTextBox')
     return AXMatches(itertools.islice(nodes, max(0, max_results)))
 
 # %% #d93281e3
@@ -1024,27 +1020,38 @@ async def click(self:CDP,
     await _bounded(_click(), 'click', timeout)
 
 # %% #bde15213
-async def _ax_id(cdp, role, name, sid, frame_id, exact, within, pred):
-    root = await cdp.ax_tree(sid=sid, frame_id=frame_id)
-    bid = root.find_id(role, name, exact=exact, within=within, pred=pred)
-    if bid is None: raise ValueError(f'No accessibility node matching role={role!r}, name={name!r}')
-    return bid
+class AXScope:
+    "Live accessibility queries on a page, a frame or the first matching subtree."
+    def __init__(self, cdp, sid, frame_id, within): store_attr()
 
+    async def _lookup(self, role, name, pred, timeout, action=False):
+        async def probe():
+            tree = await self.cdp.ax_tree(sid=self.sid, frame_id=self.frame_id)
+            node = tree and tree.find(role, name, within=self.within, pred=pred)
+            if node is None: return
+            if not action: return tree
+            if not node.props.get('disabled'): return node
+        return await wait_until(probe, f'ax node role={role!r} name={name!r}', timeout)
+
+    async def click(self,
+        role:str=None, # Accessibility role to match exactly
+        name:str|re.Pattern=None, # Exact accessible name or compiled regex
+        pred:callable=None, # Extra test a matching node must pass, as in `find`
+        timeout:float=5, # Maximum seconds for the whole click, including lookup
+    ):
+        "Wait for the first matching control to be enabled and click it once."
+        async def resolve(): return await self._lookup(role, name, pred, timeout, action=True)
+        await self.cdp.click(resolve, sid=self.sid, timeout=timeout)
 
 @patch
-async def ax_click(self:CDP,
-    role:str=None, # Accessibility role to match exactly
-    name:str=None, # Case-sensitive substring of the accessible name
+def ax(self:CDP,
+    role:str=None, # Role of the subtree to search
+    name:str|re.Pattern=None, # Exact accessible name or compiled regex for the subtree
     sid:str=None, # Session containing the target
     frame_id:str=None, # Frame to read; the session's main frame if None
-    timeout:float=5, # Maximum seconds for the click
-    exact:bool=False, # Compare names after trimming outer whitespace, without changing case or interior whitespace
-    within:str|tuple[str,str]=None, # Search inside the first matching role or exact (role, name) subtree, resolved afresh
-    pred:callable=None, # Extra test a matching node must pass, as in `find`
-):
-    "Find the first matching node in a fresh accessibility tree and click it"
-    async def resolve(): return await _ax_id(self, role, name, sid, frame_id, exact, within, pred)
-    await self.click(resolve, sid=sid, timeout=timeout)
+)->AXScope:
+    "Search the whole page or resolve the first matching subtree afresh on each lookup."
+    return AXScope(self, sid, frame_id, (role, name) if role or name is not None else None)
 
 # %% #67fddc8c
 @patch
@@ -1089,18 +1096,18 @@ async def fill_text(self:CDP,
 
 # %% #90004cbf
 @patch
-async def ax_fill(self:CDP,
+async def fill(self:AXScope,
     role:str, # Accessibility role to match exactly
-    name:str, # Case-sensitive substring of the accessible name
+    name:str|re.Pattern, # Exact accessible name or compiled regex
     text:str, # Text to replace the control's contents
-    sid:str=None, # Session containing the target
-    frame_id:str=None, # Frame to read; the session's main frame if None
-    exact:bool=False, # Compare names after trimming outer whitespace, without changing case or interior whitespace
-    within:str|tuple[str,str]=None, # Search inside the first matching role or exact (role, name) subtree
     pred:callable=None, # Extra test a matching node must pass, as in `find`
+    timeout:float=5, # Maximum seconds for lookup and replacement
 ):
-    "Find a text control in a fresh accessibility tree and replace its contents"
-    await self.fill_text(await _ax_id(self, role, name, sid, frame_id, exact, within, pred), text, sid=sid)
+    "Wait for the first matching control to be enabled and replace its text once."
+    async def replace():
+        node = await self._lookup(role, name, pred, timeout, action=True)
+        await self.cdp.fill_text(node, text, sid=self.sid)
+    await _bounded(replace(), 'fill', timeout)
 
 # %% #008b674e
 _keys = dict(
@@ -1275,21 +1282,14 @@ async def reload(self:CDP,
 
 # %% #e7343b80
 @patch
-async def wait_for_ax(self:CDP,
+async def wait(self:AXScope,
     role:str=None, # Accessibility role to match exactly, as in `find`
-    name:str=None, # Substring of the accessible name to match, as in `find`
+    name:str|re.Pattern=None, # Exact accessible name or compiled regex
     pred:callable=None, # Extra test a matching node must pass, e.g. `lambda n: not n.props.get('disabled')`
-    sid:str=None, # Session to wait in
-    frame_id:str=None, # Frame to read; the session's main frame if None
-    timeout:int=10, # Seconds to wait before raising
-    exact:bool=False, # Compare names after trimming outer whitespace, without changing case or interior whitespace
-    within:str|tuple[str,str]=None, # Search inside the first matching role or exact (role, name) subtree, resolved afresh for each tree
-):
-    "Poll `ax_tree` until a node matches `role`/`name` (as in `find`) and `pred`; returns the fresh tree"
-    async def _found():
-        t = await self.ax_tree(sid=sid, frame_id=frame_id)
-        if t is not None and t.find(role, name, exact=exact, within=within, pred=pred): return t
-    return await wait_until(_found, f'ax node role={role!r} name={name!r}', timeout)
+    timeout:float=10, # Seconds to wait before raising
+)->AXTree:
+    "Wait for a matching node, even if disabled, and return the entire fresh tree."
+    return await self._lookup(role, name, pred, timeout)
 
 # %% #37e1324c
 @patch
@@ -1822,4 +1822,4 @@ def cdp_yolo():
     "Allow all CDP classes in safepyrun"
     from pyskills import allow
     allow({CDP:..., CDPDomain:..., CDPMethod:...})
-    allow({PageDomain:..., Page:..., AXNode:..., AXTree:..., AXMatches:..., AXView:..., MatchedStyles:...})
+    allow({PageDomain:..., Page:..., AXScope:..., AXNode:..., AXTree:..., AXMatches:..., AXView:..., MatchedStyles:...})

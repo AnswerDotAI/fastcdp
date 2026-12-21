@@ -140,10 +140,10 @@ print(str(root)[:300])
     - **textbox** "Customer name: " `focusable=True` `editable=p
 ```
 
-Use `find` and `find_id` to locate elements in the tree:
+Use `find` and `find_id` on a snapshot of the tree. A string matches the whole name after trimming outer whitespace. A compiled regex such as `re.compile('Customer')` searches the name:
 
 ```python
-nmid = root.find_id('textbox', 'Customer name')
+nmid = root.find_id('textbox', 'Customer name:')
 nmid
 ```
 
@@ -155,12 +155,12 @@ nmid
 
 `await page.sel_attrs('input', 'name', 'type')` returns one dictionary per matching element. Missing requested attributes have the value `None`. Omit the attribute names to read all attributes.
 
-Interact with elements using CDP methods or these shortcuts:
+Use `page.ax()` for live lookups. `fill` and `click` wait for an enabled control. To search inside one form or dialog, specify its role and name, for example `page.ax('dialog', 'Settings')`. The scope resolves afresh on each lookup. `wait` returns the whole tree when a node matches.
 
 ```python
-await page.fill_text(nmid, 'Jeremy Howard')
-await page.click(root.find_id('radio', 'Large'))
-await page.js_node_run('this.value = "18:30"', root.find_id('InputTime', 'delivery time'))
+await page.ax().fill('textbox', 'Customer name:', 'Jeremy Howard')
+await page.ax().click('radio', 'Large')
+await page.js_node_run('this.value = "18:30"', root.find_id('InputTime', 'Preferred delivery time:'))
 ```
 
 ```output
