@@ -14,13 +14,13 @@ from fastcore.utils import *
 from fastcore.meta import delegates, splice_sig
 from fastcore.net import is_port_free, wait_port_free_async
 from fastcore.aio import wait_until
-import shutil, websockets, json, platform, asyncio, inspect, base64, httpx
+import websockets, json, platform, asyncio, inspect, base64, httpx
 from contextlib import asynccontextmanager
 from collections.abc import Callable
 from html.parser import HTMLParser
 from tempfile import TemporaryDirectory
 from importlib.resources import files
-from .setup import testing_chrome
+from .setup import testing_chrome, _installed_chrome
 
 # %% #930c2391
 if '__file__' not in globals():
@@ -170,19 +170,13 @@ async def close(self:CDP):
 def is_open(self:CDP): return self.ws.state.name == 'OPEN'
 
 # %% #65405bf6
-_chrome_bins = dict(Darwin=['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium'],
-    Linux=['google-chrome', 'chromium', 'chromium-browser'])
-
 def _in_container():
     return platform.system() == 'Linux' and (
         os.geteuid() == 0 or Path('/.dockerenv').exists() or Path('/run/.containerenv').exists() or bool(os.environ.get('container')))
 
 def chrome_bin():
     "Path of the installed Chrome/Chromium binary (`$FASTCDP_CHROME` overrides; falls back to Chrome for Testing)"
-    if (p := os.environ.get('FASTCDP_CHROME')): return p
-    bins = _chrome_bins.get(platform.system(), _chrome_bins['Linux'])
-    if (b := first(b for b in bins if Path(b).exists() or shutil.which(b))): return b
+    if p := os.environ.get('FASTCDP_CHROME') or _installed_chrome(): return str(p)
     try: return str(testing_chrome())
     except FileNotFoundError: raise FileNotFoundError('No Chrome or Chromium found; run fastcdp-setup --install stable or set FASTCDP_CHROME') from None
 
@@ -560,12 +554,12 @@ async def _enable_navigation(cdp, sid, wait):
 
 
 async def _event_wait(q, sid, deadline, pred, what):
-    while True:
-        left = deadline - asyncio.get_event_loop().time()
-        if left <= 0: raise TimeoutError(f'Timed out waiting for {what}')
-        try: m = await asyncio.wait_for(q.get(), left)
-        except asyncio.TimeoutError as e: raise TimeoutError(f'Timed out waiting for {what}') from e
-        if (sid is None or m.get('sessionId') == sid) and pred(m): return m
+    try:
+        async with asyncio.timeout_at(deadline):
+            while True:
+                m = await q.get()
+                if (sid is None or m.get('sessionId') == sid) and pred(m): return m
+    except TimeoutError as e: raise TimeoutError(f'Timed out waiting for {what}') from e
 
 # %% #c27452f4
 @patch
@@ -600,12 +594,12 @@ async def goto(self:CDP,
     `domcontentloaded` waits for initial HTML parsing; `load` waits for document load; `idle` also waits for initial network activity to settle. None guarantees application-specific readiness. Use a content wait for in-place UI updates. `wait=None` skips navigation waiting.
     """
     event = await _enable_navigation(self, sid, wait)
-    deadline = asyncio.get_running_loop().time() + timeout
     async with self.on(event) as lq, self.on(*_ready_evs) as iq:
-        r = await self.page.navigate(sid=sid, url=url)
-        if isinstance(r, dict) and (err := r.get('errorText')): raise RuntimeError(f'navigate {url[:100]}: {err}')
-        if wait is not None and isinstance(r, dict) and r.get('loaderId'): await _event_wait(lq, sid, deadline, noop, wait)
-        if wait == 'idle': await self._idle_wait(iq, sid, deadline, idle_ms)
+        async with asyncio.timeout(timeout) as timer: r = await self.page.navigate(sid=sid, url=url)
+        if isinstance(r, dict):
+            if err := r.get('errorText'): raise RuntimeError(f'navigate {url[:100]}: {err}')
+            if wait and r.get('loaderId'): await _event_wait(lq, sid, timer.when(), noop, wait)
+        if wait == 'idle': await self._idle_wait(iq, sid, timer.when(), idle_ms)
 
 # %% #dbca1de3
 @patch
@@ -1117,18 +1111,18 @@ _keys = dict(
     ArrowRight=('ArrowRight',39,''), ArrowDown=('ArrowDown',40,''), Home=('Home',36,''),
     End=('End',35,''), PageUp=('PageUp',33,''), PageDown=('PageDown',34,''), **{' ': ('Space',32,' '), '-': ('Minus',189,'-'), '=': ('Equal',187,'='), '.': ('Period',190,'.'), ',': ('Comma',188,','), '/': ('Slash',191,'/'), ';': ('Semicolon',186,';')})
 _edit_cmds = dict(a='selectAll', c='copy', x='cut', v='paste', z='undo', y='redo')
-_mod_bits = dict(alt=1, option=1, ctrl=2, control=2, meta=4, cmd=4, command=4, shift=8)
+_mac = platform.system() == 'Darwin'
+_mod_bits = dict(alt=1, option=1, ctrl=2, control=2, meta=4, cmd=4, command=4, shift=8, mod=4 if _mac else 2)
 
-def _parse_chord(key, mod, modifiers):
-    if len(key) <= 1 or '+' not in key: return key, mod, modifiers
+def _parse_chord(key, mods):
+    if len(key) <= 1 or '+' not in key: return key, mods
     prefix,key = (key[:-2], '+') if key.endswith('++') else key.rsplit('+', 1)
     if not key: raise ValueError('missing key in chord')
     for p in prefix.split('+'):
-        pl = p.strip().lower()
-        if pl == 'mod': mod = True
-        elif pl in _mod_bits: modifiers |= _mod_bits[pl]
-        else: raise ValueError(f'unknown modifier {p!r}')
-    return key, mod, modifiers
+        bit = _mod_bits.get(p.strip().lower())
+        if not bit: raise ValueError(f'unknown modifier {p!r}')
+        mods |= bit
+    return key, mods
 
 @patch
 async def press(self:CDP,
@@ -1144,19 +1138,17 @@ async def press(self:CDP,
 ):
     "Send a full native key press, or one key down/up event"
     if not key: return
-    key,mod,modifiers = _parse_chord(key, mod, modifiers)
-    mac = platform.system() == 'Darwin'
-    if mod: modifiers |= 4 if mac else 2
-    mods = modifiers | (alt*1 + ctrl*2 + meta*4 + shift*8)
-    kl = key.lower()
-    if mods & 4 and kl in _edit_cmds and not mac: mods = (mods & ~4) | 2
+    mods = modifiers | (alt + ctrl*2 + meta*4 + shift*8) | (mod * _mod_bits['mod'])
+    key,mods = _parse_chord(key, mods)
+    edit = _edit_cmds.get(key.lower()) if mods & 4 else None
+    if edit and not _mac: mods = (mods & ~4) | 2
     if key in _keys: code,vk,text = _keys[key]
     elif len(key)==1 and key.isascii() and key.isalnum():
         code,vk,text = ('Key' if key.isalpha() else 'Digit')+key.upper(), ord(key.upper()), key
     else: code,vk,text = '',0,key if len(key)==1 else ''
     if mods not in (0,8): text = ''
     kw = dict(sid=sid, modifiers=mods, key=key, code=code, windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk)
-    cmds = [_edit_cmds[kl]] if (mods & 4) and not (mods & 8) and kl in _edit_cmds else []
+    cmds = [edit] if edit and _mac and not (mods & 8) else []
     if down is not False: await self.input.dispatchKeyEvent(type='keyDown', text=text, commands=cmds, **kw)
     if down is not True: await self.input.dispatchKeyEvent(type='keyUp', **kw)
 
@@ -1197,13 +1189,12 @@ async def expect_navigation(self:CDP,
     """
     event = await _enable_navigation(self, sid, wait)
     fid = (await self.page.getFrameTree(sid=sid))['frame']['id']
-    deadline = asyncio.get_running_loop().time() + timeout
     async with self.on(*_nav_evs) as nq, self.on(event) as lq, self.on(*_ready_evs) as iq:
-        yield
-        nav = await _event_wait(nq, sid, deadline, lambda m: _nav_url(m, fid) is not None, 'navigation')
+        async with asyncio.timeout(timeout) as timer: yield
+        nav = await _event_wait(nq, sid, timer.when(), lambda m: _nav_url(m, fid) is not None, 'navigation')
         if wait is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
-            await _event_wait(lq, sid, deadline, noop, wait)
-        if wait == 'idle': await self._idle_wait(iq, sid, deadline, idle_ms)
+            await _event_wait(lq, sid, timer.when(), noop, wait)
+        if wait == 'idle': await self._idle_wait(iq, sid, timer.when(), idle_ms)
 
 @patch
 @delegates(CDP.expect_navigation)
@@ -1307,17 +1298,20 @@ async def wait_for_new_page(self:CDP,
 
 # %% #90320ba6
 class _EvtBuf:
-    "Accumulate events from subscribed queues, draining on read"
+    "Keep event history as a subscriber alongside the live queues."
     def __init__(self, cdp, *events):
-        self.q,self.items = asyncio.Queue(),[]
-        self.cdp,self.events = cdp,events
-        for e in events: cdp._events.setdefault(e, []).append(self.q)
-    def drain(self, sid=None):
-        while not self.q.empty(): self.items.append(self.q.get_nowait())
+        self.items,self.cdp,self.events = [],cdp,events
+        for e in events: cdp._events.setdefault(e, []).append(self)
+    def put_nowait(self, msg): self.items.append(msg)
+    def read(self, sid=None):
         return [m for m in self.items if m.get('sessionId') == sid] if sid else self.items
     def close(self):
-        self.drain()
-        for e in self.events: self.cdp._events[e].remove(self.q)
+        for e in self.events: self.cdp._events[e].remove(self)
+
+def _capture(cdp, name, sid, *events):
+    if buf := getattr(cdp, name, None):
+        buf.items = [m for m in buf.items if m.get('sessionId') != sid] if sid else []
+    else: setattr(cdp, name, _EvtBuf(cdp, *events))
 
 # %% #de5cc516
 def _fmt_console(m):
@@ -1329,19 +1323,19 @@ def _fmt_console(m):
 async def start_console(self:CDP, sid:str=None):
     "Enable and start buffering console messages and uncaught exceptions"
     await self.runtime.enable(sid=sid)
-    self._console = _EvtBuf(self, 'Runtime.consoleAPICalled', 'Runtime.exceptionThrown')
+    _capture(self, '_console', sid, 'Runtime.consoleAPICalled', 'Runtime.exceptionThrown')
 
 @patch
 async def console(self:CDP, pattern:str=None, sid:str=None):
     "Console/exception messages buffered since `start_console`, filtered by regex `pattern`"
-    res = [_fmt_console(m) for m in self._console.drain(sid)]
+    res = [_fmt_console(m) for m in self._console.read(sid)]
     return [s for s in res if re.search(pattern, s)] if pattern else res
 
 # %% #92b9aec1
 _dom_binding = '__fastcdp_dom_text'
 
 def _dom_rows(buf, sid):
-    buf.items = [m for m in buf.drain(sid) if m['params']['name'] == _dom_binding]
+    buf.items = [m for m in buf.read(sid) if m['params']['name'] == _dom_binding]
     return buf.items
 
 @patch
@@ -1427,12 +1421,12 @@ async def stop_dom_text(self:CDP,
 async def start_network(self:CDP, sid:str=None):
     "Enable and start buffering network responses"
     await self.network.enable(sid=sid)
-    self._network = _EvtBuf(self, 'Network.responseReceived')
+    _capture(self, '_network', sid, 'Network.responseReceived')
 
 @patch
 async def requests(self:CDP, pattern:str=None, sid:str=None):
     "(status,url,requestId) of responses buffered since `start_network`, url filtered by regex `pattern`"
-    res = [(p['response']['status'], p['response']['url'], p['requestId']) for m in self._network.drain(sid) for p in [m['params']]]
+    res = [(p['response']['status'], p['response']['url'], p['requestId']) for m in self._network.read(sid) for p in [m['params']]]
     return [r for r in res if re.search(pattern, r[1])] if pattern else res
 
 @patch
@@ -1491,7 +1485,7 @@ class WSFrames(list):
 async def start_ws(self:CDP, sid:str=None):
     "Enable and start buffering websocket frames, both directions"
     await self.network.enable(sid=sid)
-    self._ws = _EvtBuf(self, 'Network.webSocketFrameSent', 'Network.webSocketFrameReceived')
+    _capture(self, '_ws', sid, 'Network.webSocketFrameSent', 'Network.webSocketFrameReceived')
 
 @patch
 async def ws_frames(self:CDP,
@@ -1500,9 +1494,8 @@ async def ws_frames(self:CDP,
     sid:str=None, # Session whose frames to read
 )->WSFrames:
     "Frames buffered since `start_ws`; a snapshot, so to read a frame that may still be in flight use `wait_for_frame`"
-    res = WSFrames(WSFrame(m['method'].endswith('Sent'), m['params']['timestamp'], m['params']['response']['payloadData']) for m in self._ws.drain(sid))
-    if sent is not None: res = WSFrames(f for f in res if f.sent == sent)
-    return WSFrames(f for f in res if re.search(pattern, f.payload)) if pattern else res
+    frames = (WSFrame(m['method'].endswith('Sent'), m['params']['timestamp'], m['params']['response']['payloadData']) for m in self._ws.read(sid))
+    return WSFrames(f for f in frames if (sent is None or f.sent == sent) and (not pattern or re.search(pattern, f.payload)))
 
 # %% #3674a511
 @patch

@@ -25,18 +25,21 @@ Find Chrome and build an OS-native launcher with a dedicated profile and remote 
 """
 
 
+def _installed_chrome():
+    sys = platform.system()
+    if sys == 'Darwin':
+        return first((Path(f'/Applications/{n}.app/Contents/MacOS/{n}') for n in ('Google Chrome', 'Chromium')), Path.is_file)
+    if sys == 'Windows':
+        roots = ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA')
+        return first((Path(os.environ[v])/'Google/Chrome/Application/chrome.exe' for v in roots if v in os.environ), Path.is_file)
+    for n in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'):
+        if p := shutil.which(n): return Path(p)
+
+
 def chrome_path():
     "Find the installed Chrome (or Chromium) executable."
-    sys = platform.system()
-    if sys == 'Darwin': return Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
-    if sys == 'Windows':
-        cands = [Path(os.environ.get(v, ''))/'Google/Chrome/Application/chrome.exe'
-            for v in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA')]
-        if (p := first(cands, Path.is_file)): return p
-        raise FileNotFoundError('chrome.exe not found')
-    for n in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'):
-        if (p := shutil.which(n)): return Path(p)
-    raise FileNotFoundError('chrome not found on PATH')
+    if p := _installed_chrome(): return p
+    raise FileNotFoundError('No Chrome or Chromium found')
 
 
 _LSREGISTER = Path('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister')
@@ -141,9 +144,9 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
     """Build a native macOS `.app` launcher that auto-syncs an APFS clone of `chrome`'s `.app` with our icon.
 
     ```{python}
-    if platform.system() == 'Darwin' and chrome_path().is_file():
+    if platform.system() == 'Darwin' and (chrome := _installed_chrome()):
         with TemporaryDirectory(prefix='fastcdp-test-') as td:
-            app = _mac_app(chrome_path(), 'CDP Chrome', 9223, Path(td)/'prof', Path(td), register=False)
+            app = _mac_app(chrome, 'CDP Chrome', 9223, Path(td)/'prof', Path(td), register=False)
             info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
             assert info['CFBundleIdentifier'] == 'ai.answer.fastcdp.cdp-chrome'
             assert info['CFBundleShortVersionString']
@@ -157,8 +160,7 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
     if src_app.suffix != '.app' or not src_app.is_dir(): raise ValueError(f'Expected an executable inside a .app bundle, got {chrome}')
     if subprocess.run(['xcode-select', '-p'], capture_output=True).returncode != 0:
         raise RuntimeError('Xcode Command Line Tools are required on macOS (run: xcode-select --install)')
-    profile = Path(profile).expanduser().resolve()
-    dest = Path(dest).expanduser()
+    dest = dest or _mac_dest()
     dest.mkdir(parents=True, exist_ok=True)
     ident = _ident(name) or 'cdp-chrome'
     cache = (Path.home()/'.cache/fastcdp/mac-apps'/ident).resolve()
@@ -199,6 +201,7 @@ static const char *PROFILE_FLAG = {_cstr(f'--user-data-dir={profile}')};
 
 
 def _linux_app(chrome, name, port, profile, dest):
+    dest = dest or Path.home()/'.local/share'
     ic = dest/'icons/hicolor/256x256/apps/cdp-chrome.png'
     ic.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(files('fastcdp')/'icons/cdp-chrome.png', ic)
@@ -216,7 +219,8 @@ Categories=Development;
 
 
 def _win_app(chrome, name, port, profile, dest):
-    ic = Path(profile)/'cdp-chrome.ico'
+    dest = dest or Path(os.environ['APPDATA'])/'Microsoft/Windows/Start Menu/Programs'
+    ic = profile/'cdp-chrome.ico'
     ic.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(files('fastcdp')/'icons/cdp-chrome.ico', ic)
     dest.mkdir(parents=True, exist_ok=True)
@@ -372,17 +376,11 @@ def main(
     dest:str=None, # Destination directory (default: `/Applications` or `~/Applications` on macOS, `~/.local/share` on Linux, Start Menu on Windows)
 ):
     "Create the CDP Chrome launcher, or use `--install` to provision a separate Chrome for Testing."
-    if install:
-        res = install_chrome(install, with_deps=with_deps)
-        print(res)
-        return
+    if install: return print(install_chrome(install, with_deps=with_deps))
     if with_deps: raise ValueError('--with-deps requires --install')
-    profile = (Path(profile).expanduser() if profile else Path.home()/'.cache/fastcdp/cdp-chrome').resolve()
-    dest = Path(dest).expanduser() if dest else None
     sys = platform.system()
-    if sys == 'Darwin': res = _mac_app(chrome_path(), name, port, profile, dest or _mac_dest())
-    elif sys == 'Linux': res = _linux_app(chrome_path(), name, port, profile, dest or Path.home()/'.local/share')
-    elif sys == 'Windows':
-        res = _win_app(chrome_path(), name, port, profile, dest or Path(os.environ['APPDATA'])/'Microsoft/Windows/Start Menu/Programs')
-    else: raise RuntimeError(f'Unsupported OS: {sys}')
+    build = dict(Darwin=_mac_app, Linux=_linux_app, Windows=_win_app).get(sys)
+    if not build: raise RuntimeError(f'Unsupported OS: {sys}')
+    profile = (Path(profile).expanduser() if profile else Path.home()/'.cache/fastcdp/cdp-chrome').resolve()
+    res = build(chrome_path(), name, port, profile, Path(dest).expanduser() if dest else None)
     print(f'Created {res}\nConnect with: cdp = await CDP.remote({port})')
