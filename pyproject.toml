@@ -19,7 +19,7 @@ dependencies = [
   "httpx",
   "fastcore>=2.3.27"
 ]
-version = "0.0.44"
+version = "0.0.45"
 
 [project.optional-dependencies]
 dev = ["pyskills>=0.0.30"]
