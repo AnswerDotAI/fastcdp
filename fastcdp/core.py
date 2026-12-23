@@ -14,6 +14,7 @@ from fastcore.utils import *
 from fastcore.meta import delegates, splice_sig
 from fastcore.net import is_port_free, wait_port_free_async
 from fastcore.aio import wait_until
+from fastcore.xml import voids
 import websockets, json, platform, asyncio, inspect, base64, httpx
 from contextlib import asynccontextmanager
 from collections.abc import Callable
@@ -1436,8 +1437,6 @@ async def response_body(self:CDP, requestId:str, sid:str=None):
     return base64.b64decode(r['body']).decode() if r['base64Encoded'] else r['body']
 
 # %% #12ab6af6
-_void_els = {'area','base','br','col','embed','hr','img','input','link','meta','source','track','wbr'}
-
 class _TopEls(HTMLParser):
     "Collect (tag, id, hx-swap-oob) for each top-level element of a fragment"
     def __init__(self):
@@ -1447,9 +1446,9 @@ class _TopEls(HTMLParser):
         if self._depth == 0:
             d = dict(attrs)
             self.els.append((tag, d.get('id'), d.get('hx-swap-oob')))
-        if tag not in _void_els: self._depth += 1
+        if tag not in voids: self._depth += 1
     def handle_endtag(self, tag):
-        if tag not in _void_els: self._depth = max(0, self._depth-1)
+        if tag not in voids: self._depth = max(0, self._depth-1)
 
 # %% #e1355de7
 class WSFrame:
@@ -1494,8 +1493,14 @@ async def ws_frames(self:CDP,
     sid:str=None, # Session whose frames to read
 )->WSFrames:
     "Frames buffered since `start_ws`; a snapshot, so to read a frame that may still be in flight use `wait_for_frame`"
-    frames = (WSFrame(m['method'].endswith('Sent'), m['params']['timestamp'], m['params']['response']['payloadData']) for m in self._ws.read(sid))
-    return WSFrames(f for f in frames if (sent is None or f.sent == sent) and (not pattern or re.search(pattern, f.payload)))
+    frames = WSFrames()
+    for m in self._ws.read(sid):
+        outgoing = m['method'].endswith('Sent')
+        if sent is not None and sent!=outgoing: continue
+        p = m['params']
+        payload = p['response']['payloadData']
+        if not pattern or re.search(pattern, payload): frames.append(WSFrame(outgoing, p['timestamp'], payload))
+    return frames
 
 # %% #3674a511
 @patch
