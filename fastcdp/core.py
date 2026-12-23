@@ -16,7 +16,7 @@ from fastcore.net import is_port_free, wait_port_free_async
 from fastcore.aio import wait_until
 from fastcore.xml import voids
 import websockets, json, platform, asyncio, inspect, base64, httpx
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from collections.abc import Callable
 from html.parser import HTMLParser
 from tempfile import TemporaryDirectory
@@ -59,14 +59,19 @@ def cdp_conninfo(
     p:str=None, # Contents of a `DevToolsActivePort` file
     d:str|Path=None, # Profile dir whose `DevToolsActivePort` to read
 ):
-    "Connection info from contents `p`, profile dir `d`, or the default Chrome profile"
-    if d: p = (Path(d)/'DevToolsActivePort').read_text()
-    if not p:
+    "Read the two-line endpoint from `p`, profile `d`, or the default Chrome profile if neither was supplied."
+    if d is not None: p = (Path(d)/'DevToolsActivePort').read_text()
+    elif p is None:
         paths = _chrome_paths.get(platform.system(), _chrome_paths['Linux'])
-        f = first(Path.home()/p for p in paths if (Path.home()/p).exists())
+        f = first(map(Path.home().joinpath, paths), Path.exists)
         if not f: raise FileNotFoundError('No Chrome or Chromium DevToolsActivePort found')
         p = f.read_text()
-    return ''.join(p.strip().splitlines()[:2])
+    return _endpoint(p)[1]
+
+def _endpoint(text):
+    lines = text.strip().splitlines()
+    if len(lines)<2 or not lines[1].startswith('/'): raise ValueError('Incomplete DevToolsActivePort record')
+    return int(lines[0]), lines[0]+lines[1]
 
 # %% #48f443ee
 class CDP:
@@ -194,12 +199,12 @@ async def _wait_chrome_port(proc, f, errp, timeout):
     def _err(msg):
         detail = errp.read_text(errors='replace').strip()[-1000:] if errp.exists() else ''
         return f'{msg}\n{detail}' if detail else msg
-    async def _ready():
-        if f.exists(): return True
+    def _ready():
         if proc.returncode is not None:
-            await proc.wait()
             raise RuntimeError(_err('Chrome exited at launch; check its system dependencies and profile directory'))
-    try: await wait_until(_ready, 'Chrome debug endpoint', timeout=timeout, sleep=0.05)
+        try: return _endpoint(f.read_text())
+        except (FileNotFoundError, ValueError): return None
+    try: return await wait_until(_ready, 'Chrome debug endpoint', timeout=timeout, sleep=0.05)
     except TimeoutError as e: raise TimeoutError(_err(str(e))) from None
 
 
@@ -222,29 +227,27 @@ async def launch(cls:CDP,
     d = Path(user_data_dir) if user_data_dir else Path.home()/'.cache'/'fastcdp'/'profile'
     d.mkdir(parents=True, exist_ok=True)
     f = d/'DevToolsActivePort'
-    if f.exists():
-        ci = cdp_conninfo(d=d)
-        port = int(ci.split('/', 1)[0])
-        if is_port_free(port): f.unlink()   # provably stale: nothing is listening
-        elif not reuse: raise RuntimeError(f'{f} names a running Chrome on port {port}; pass reuse=True to connect to it')
-        else:
-            try: self = await cls.connect(wsconn=ci, debug=debug)
-            except (OSError, websockets.WebSocketException) as e: raise RuntimeError(f'port {port} from {f} is in use but not connectable; is something other than Chrome using it?') from e
-            self.proc,self.port = None,port
-            return self
-    errp = d/'chrome.err'
-    with errp.open('wb') as errf:
-        proc = await asyncio.create_subprocess_exec(chrome or chrome_bin(), *_chrome_flags(d, headless, window_size, args),
-            stdout=asyncio.subprocess.DEVNULL, stderr=errf)
+    endpoint = _endpoint(f.read_text()) if f.exists() else None
+    if endpoint and is_port_free(endpoint[0]):
+        f.unlink()  # Stale: nothing is listening.
+        endpoint = None
+    if endpoint and not reuse: raise RuntimeError(f'{f} names a running Chrome on port {endpoint[0]}; pass reuse=True to connect to it')
+
+    proc,errp = None,d/'chrome.err'
+    if not endpoint:
+        with errp.open('wb') as errf:
+            proc = await asyncio.create_subprocess_exec(chrome or chrome_bin(), *_chrome_flags(d, headless, window_size, args),
+                stdout=asyncio.subprocess.DEVNULL, stderr=errf)
     try:
-        await _wait_chrome_port(proc, f, errp, timeout)
-        ci = cdp_conninfo(d=d)
+        port,ci = endpoint or await _wait_chrome_port(proc, f, errp, timeout)
         self = await cls.connect(wsconn=ci, debug=debug)
-        self.proc,self.port = proc, int(ci.split('/', 1)[0])
-        return self
-    except BaseException:
-        await stop_proc(proc, grace=5)
+    except BaseException as e:
+        if proc: await stop_proc(proc, grace=5)
+        elif isinstance(e, (OSError, websockets.WebSocketException)):
+            raise RuntimeError(f'port {port} from {f} is in use but not connectable; is something other than Chrome using it?') from e
         raise
+    self.proc,self.port = proc,port
+    return self
 
 # %% #7055c385
 @patch
@@ -550,8 +553,11 @@ def _check_wait(wait):
 async def _enable_navigation(cdp, sid, wait):
     _check_wait(wait)
     await cdp.page.enable(sid=sid)
-    if wait == 'idle': await cdp.network.enable(sid=sid)
-    return 'Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired'
+    if wait is None: return nullcontext(),nullcontext()
+    load = cdp.on('Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired')
+    if wait != 'idle': return load,nullcontext()
+    await cdp.network.enable(sid=sid)
+    return load,cdp.on(*_ready_evs)
 
 
 async def _event_wait(q, sid, deadline, pred, what):
@@ -563,8 +569,7 @@ async def _event_wait(q, sid, deadline, pred, what):
     except TimeoutError as e: raise TimeoutError(f'Timed out waiting for {what}') from e
 
 # %% #c27452f4
-@patch
-async def _idle_wait(self:CDP, q, sid, deadline, idle_ms):
+async def _idle_wait(q, sid, deadline, idle_ms):
     live,clock = set(),asyncio.get_event_loop().time
     quiet_at = clock() + idle_ms/1000
     while True:
@@ -594,13 +599,13 @@ async def goto(self:CDP,
 
     `domcontentloaded` waits for initial HTML parsing; `load` waits for document load; `idle` also waits for initial network activity to settle. None guarantees application-specific readiness. Use a content wait for in-place UI updates. `wait=None` skips navigation waiting.
     """
-    event = await _enable_navigation(self, sid, wait)
-    async with self.on(event) as lq, self.on(*_ready_evs) as iq:
+    load,idle = await _enable_navigation(self, sid, wait)
+    async with load as lq, idle as iq:
         async with asyncio.timeout(timeout) as timer: r = await self.page.navigate(sid=sid, url=url)
         if isinstance(r, dict):
             if err := r.get('errorText'): raise RuntimeError(f'navigate {url[:100]}: {err}')
-            if wait and r.get('loaderId'): await _event_wait(lq, sid, timer.when(), noop, wait)
-        if wait == 'idle': await self._idle_wait(iq, sid, timer.when(), idle_ms)
+            if lq is not None and r.get('loaderId'): await _event_wait(lq, sid, timer.when(), noop, wait)
+        if iq is not None: await _idle_wait(iq, sid, timer.when(), idle_ms)
 
 # %% #dbca1de3
 @patch
@@ -1188,14 +1193,14 @@ async def expect_navigation(self:CDP,
 
     Put the action inside `async with page.expect_navigation():`. On exit, perform the requested wait. In-place updates need content waits instead. Starting this context after the action can miss its events.
     """
-    event = await _enable_navigation(self, sid, wait)
+    load,idle = await _enable_navigation(self, sid, wait)
     fid = (await self.page.getFrameTree(sid=sid))['frame']['id']
-    async with self.on(*_nav_evs) as nq, self.on(event) as lq, self.on(*_ready_evs) as iq:
+    async with self.on(*_nav_evs) as nq, load as lq, idle as iq:
         async with asyncio.timeout(timeout) as timer: yield
         nav = await _event_wait(nq, sid, timer.when(), lambda m: _nav_url(m, fid) is not None, 'navigation')
-        if wait is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
+        if lq is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
             await _event_wait(lq, sid, timer.when(), noop, wait)
-        if wait == 'idle': await self._idle_wait(iq, sid, timer.when(), idle_ms)
+        if iq is not None: await _idle_wait(iq, sid, timer.when(), idle_ms)
 
 @patch
 @delegates(CDP.expect_navigation)

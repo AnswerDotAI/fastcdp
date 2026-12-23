@@ -136,8 +136,12 @@ int main(int argc, char **argv) {
 
 
 def _ident(name): return re.sub(r'\W+', '-', name.lower()).strip('-')
-def _cstr(s): return json.dumps(str(s), ensure_ascii=False)
 def _mac_dest(): return Path('/Applications') if os.access('/Applications', os.W_OK) else Path.home()/'Applications'
+
+
+def _mac_info(app):
+    plist = app/'Contents/Info.plist'
+    return plistlib.loads(plist.read_bytes()) if plist.is_file() else {}
 
 
 def _mac_app(chrome, name, port, profile, dest, register=True):
@@ -147,14 +151,18 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
     if platform.system() == 'Darwin' and (chrome := _installed_chrome()):
         with TemporaryDirectory(prefix='fastcdp-test-') as td:
             app = _mac_app(chrome, 'CDP Chrome', 9223, Path(td)/'prof', Path(td), register=False)
-            info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
+            info = _mac_info(app)
             assert info['CFBundleIdentifier'] == 'ai.answer.fastcdp.cdp-chrome'
             assert info['CFBundleShortVersionString']
             assert (app/'Contents/Resources/icon.icns').is_file()
             assert (app/'Contents/MacOS'/info['CFBundleExecutable']).is_file()
             subprocess.run(['codesign', '--verify', '--strict', app], check=True, capture_output=True)
+            from fastcore.test import expect_fail
+            app.rename(Path(td)/'Other.app')
+            with expect_fail(FileExistsError): _mac_app(chrome, 'Other', 9223, Path(td)/'prof', Path(td), register=False)
     ```
     """
+    if not name or '/' in name: raise ValueError('Launcher name must be a single filename')
     chrome = Path(chrome).resolve()
     src_app = chrome.parents[2]
     if src_app.suffix != '.app' or not src_app.is_dir(): raise ValueError(f'Expected an executable inside a .app bundle, got {chrome}')
@@ -164,34 +172,30 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
     dest.mkdir(parents=True, exist_ok=True)
     ident = _ident(name) or 'cdp-chrome'
     cache = (Path.home()/'.cache/fastcdp/mac-apps'/ident).resolve()
-    src_plist = src_app/'Contents/Info.plist'
-    src_info = plistlib.loads(src_plist.read_bytes()) if src_plist.is_file() else {}
+    src_info = _mac_info(src_app)
     app = dest/f'{name}.app'
     with TemporaryDirectory(prefix='.fastcdp-', dir=dest) as tmp:
-        tmp = Path(tmp)
-        tmp_app = tmp/f'{name}.app'
-        (tmp_app/'Contents/MacOS').mkdir(parents=True)
-        (tmp_app/'Contents/Resources').mkdir(parents=True)
-        src_m = tmp/'launch.m'
-        defs = rf'''static const char *SRC_APP = {_cstr(src_app)};
-static const char *TARGET_EXE = {_cstr(chrome.name)};
-static const char *CACHE_ROOT = {_cstr(cache)};
-static const char *PORT_FLAG = {_cstr(f'--remote-debugging-port={port}')};
-static const char *PROFILE_FLAG = {_cstr(f'--user-data-dir={profile}')};
-'''
-        src_m.write_text(defs + _MAC_LAUNCHER_M)
+        tmp_app = Path(tmp)/app.name
+        contents = tmp_app/'Contents'
+        (contents/'MacOS').mkdir(parents=True)
+        (contents/'Resources').mkdir(parents=True)
+        defs = dict(SRC_APP=src_app, TARGET_EXE=chrome.name, CACHE_ROOT=cache,
+            PORT_FLAG=f'--remote-debugging-port={port}', PROFILE_FLAG=f'--user-data-dir={profile}')
+        flags = [f'-D{k}={json.dumps(str(v), ensure_ascii=False)}' for k,v in defs.items()]
         subprocess.run(['/usr/bin/clang', '-O2', '-Wall', '-Wextra', '-fobjc-arc', '-framework', 'AppKit',
-            src_m, '-o', tmp_app/'Contents/MacOS'/ident], check=True)
-        shutil.copy(files('fastcdp')/'icons/cdp-chrome.icns', tmp_app/'Contents/Resources/icon.icns')
+            *flags, '-x', 'objective-c', '-', '-o', contents/'MacOS'/ident], input=_MAC_LAUNCHER_M.encode(), check=True)
+        shutil.copy(files('fastcdp')/'icons/cdp-chrome.icns', contents/'Resources/icon.icns')
         plist = dict(CFBundleIdentifier=f'ai.answer.fastcdp.{ident}', CFBundleName=name, CFBundleDisplayName=name,
             CFBundleExecutable=ident, CFBundleIconFile='icon.icns', CFBundlePackageType='APPL', CFBundleSignature='????',
             CFBundleInfoDictionaryVersion='6.0', CFBundleShortVersionString=src_info.get('CFBundleShortVersionString', '1.0'),
             CFBundleVersion=src_info.get('CFBundleVersion', '1.0'),
             LSMinimumSystemVersion=src_info.get('LSMinimumSystemVersion', '12.0'), NSHighResolutionCapable=True)
-        (tmp_app/'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
-        (tmp_app/'Contents/PkgInfo').write_bytes(b'APPL????')
+        (contents/'Info.plist').write_bytes(plistlib.dumps(plist))
+        (contents/'PkgInfo').write_bytes(b'APPL????')
         subprocess.run(['codesign', '--force', '--sign', '-', tmp_app], check=True, capture_output=True)
-        if app.exists(): shutil.rmtree(app)
+        if app.exists():
+            if _mac_info(app).get('CFBundleIdentifier') != plist['CFBundleIdentifier']: raise FileExistsError(app)
+            shutil.rmtree(app)
         tmp_app.rename(app)
     os.utime(app, None)
     if register:
