@@ -106,12 +106,13 @@ async def run(self:Vitest,
 
 # %% #ba639336
 @patch
-async def _node(self:Vitest, msg, target):
+async def _node(self:Vitest, msg, options):
     p = self.page
-    options = {k:v for k,v in (msg.get('options') or {}).items() if k in ('timeout','strict')}
-    expr = f"""[...document.querySelectorAll('iframe[data-vitest]')]
+    target = msg.get('target') or dict(selector='body')
+    find = {k:v for k,v in options.items() if k in ('timeout','strict')}
+    expr = rf"""[...document.querySelectorAll('iframe[data-vitest]')]
         .find(f => new URL(f.src).searchParams.get('iframeId') === {json.dumps(msg.testPath)})
-        .contentWindow.__fastcdp_find({json.dumps(target['selector'])}, {json.dumps(options)})"""
+        .contentWindow.__fastcdp_find({json.dumps(target['selector'])}, {json.dumps(find)})"""
     r = await p.runtime.evaluate(expression=expr, awaitPromise=True)
     if 'exceptionDetails' in r:
         e = r['exceptionDetails']
@@ -155,20 +156,20 @@ async def _action(self:Vitest, m):
         await self.page.network.setCacheDisabled(cacheDisabled=True)
         await self.page.goto(m.url)
         return
-    p = self.page
-    if m.action == 'viewport':
-        return await p.emulation.setDeviceMetricsOverride(width=m.width, height=m.height, deviceScaleFactor=1, mobile=False)
-    if m.action == 'keyboard': return await self._keyboard(m.actions, m.unreleased)
-    if m.action == 'cleanup': return await self._keyboard([], m.unreleased, auto_close=True)
-    if m.action == 'tab': return await p.press('Tab', shift=m.get('shift', False))
-    resolve = lambda: self._node(m, m.get('target') or dict(selector='body'))
+    p,action = self.page,m.action
+    if action == 'viewport': return await p.set_viewport(m.width, m.height)
+    if action == 'keyboard': return await self._keyboard(m.actions, m.unreleased)
+    if action == 'cleanup': return await self._keyboard([], m.unreleased, auto_close=True)
+    if action == 'tab': return await p.press('Tab', shift=m.get('shift', False))
     options = m.get('options') or {}
-    if m.action == 'click': return await p.click(resolve, timeout=options.get('timeout', 5000)/1000)
-    if m.action == 'hover': return await p.hover(resolve, timeout=options.get('timeout', 5000)/1000)
-    if m.action not in ('fill', 'clear', 'type', 'screenshot'): raise ValueError(f'Unsupported fastcdp action: {m.action}')
-    target = await resolve()
-    if m.action in ('fill', 'clear'): return await p.fill_text(target, m.get('text', ''))
-    if m.action == 'type':
+    if action in ('click', 'hover'):
+        # Mouse movement can replace the node. Resolve the locator afresh on each attempt.
+        resolve = partial(self._node, m, options)
+        return await getattr(p, action)(resolve, timeout=options.get('timeout', 5000)/1000)
+    if action not in ('fill', 'clear', 'type', 'screenshot'): raise ValueError(f'Unsupported fastcdp action: {action}')
+    target = await self._node(m, options)
+    if action in ('fill', 'clear'): return await p.fill_text(target, m.get('text', ''))
+    if action == 'type':
         if not options.get('skipClick'): await p.DOM.focus(backendNodeId=target)
         return await self._keyboard(m.actions, options.get('unreleased', []), not options.get('skipAutoClose', False))
     box = (await p.DOM.getBoxModel(backendNodeId=target))['border']

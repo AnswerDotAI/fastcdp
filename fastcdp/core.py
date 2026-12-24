@@ -392,6 +392,8 @@ async def wait_event(self:CDP, event:str, timeout:int=10):
     async with self.on(event) as q: return await asyncio.wait_for(q.get(), timeout)
 
 # %% #1d2f0ec0
+def _query(sel): return f'document.querySelector({json.dumps(sel)})'
+
 @patch
 async def wait_for(self:CDP, expr:str, sid:str=None, timeout:int=10):
     "Wait for JS expression to be truthy in the page, return its value"
@@ -408,7 +410,7 @@ async def wait_for_selector(self:CDP,
     timeout:int=10, # Seconds to wait before raising
 ):
     "Wait for CSS selector `sel` to match an element (with `present=False`, to match none)"
-    expr = f'!!document.querySelector({json.dumps(sel)})'
+    expr = f'!!{_query(sel)}'
     return await self.wait_for(expr if present else f'!({expr})', sid, timeout)
 
 @patch
@@ -1638,8 +1640,8 @@ async def wait_for_text(self:CDP,
     timeout:int=10, # Seconds to wait before raising
 ):
     "Wait for `text` to appear in (or, with `present=False`, disappear from) the page body or one element"
-    src = f'(document.querySelector({json.dumps(sel)})?.textContent ?? "")' if sel else '(document.body?.innerText ?? "")'
-    expr = f'{src}.includes({json.dumps(text)})'
+    src = f'{_query(sel)}?.textContent' if sel else 'document.body?.innerText'
+    expr = f'({src} ?? "").includes({json.dumps(text)})'
     return await self.wait_for(expr if present else f'!({expr})', sid, timeout)
 
 # %% #0db49ab5
@@ -1694,17 +1696,17 @@ document.addEventListener(event, function h(e) {{
 @patch
 async def sel_text(self:CDP, sel:str, sid:str=None):
     "`textContent` of the first element matching CSS selector `sel`, or None"
-    return await self.eval(f'document.querySelector({json.dumps(sel)})?.textContent', sid)
+    return await self.eval(f'{_query(sel)}?.textContent', sid)
 
 @patch
 async def sel_exists(self:CDP, sel:str, sid:str=None)->bool:
     "Whether any element matches CSS selector `sel`"
-    return await self.eval(f'!!document.querySelector({json.dumps(sel)})', sid)
+    return await self.eval(f'!!{_query(sel)}', sid)
 
 @patch
 async def sel_visible(self:CDP, sel:str, sid:str=None)->bool:
     "Whether the first matching element has a visible box; absent elements return False"
-    return await self.eval(f'!!document.querySelector({json.dumps(sel)})?.checkVisibility({{visibilityProperty:true, opacityProperty:true}})', sid)
+    return await self.eval(f'!!{_query(sel)}?.checkVisibility({{visibilityProperty:true, opacityProperty:true}})', sid)
 
 @patch
 async def sel_click(self:CDP, sel:str, sid:str=None, shift:bool=False):
@@ -1721,7 +1723,7 @@ async def sel_hover(self:CDP, sel:str, sid:str=None):
 @patch
 async def sel_attr(self:CDP, sel:str, name:str, sid:str=None):
     "Attribute `name` of the first element matching CSS selector `sel`, or None"
-    return await self.eval(f'document.querySelector({json.dumps(sel)})?.getAttribute({json.dumps(name)})', sid)
+    return await self.eval(f'{_query(sel)}?.getAttribute({json.dumps(name)})', sid)
 
 @patch
 async def sel_count(self:CDP, sel:str, sid:str=None)->int:
@@ -1736,12 +1738,12 @@ async def sel_map(self:CDP, sel:str, fn:str, sid:str=None)->list:
 @patch
 async def sel_prop(self:CDP, sel:str, name:str, sid:str=None):
     "Live property `name` of the first matching element, or None"
-    return await self.eval(f'document.querySelector({json.dumps(sel)})?.[{json.dumps(name)}]', sid)
+    return await self.eval(f'{_query(sel)}?.[{json.dumps(name)}]', sid)
 
 @patch
 async def wait_for_prop(self:CDP, sel:str, name:str, value, sid:str=None, timeout:int=10):
     "Wait for an element's live property to equal `value` (JS strict equality)"
-    expr = f'(() => {{ const e = document.querySelector({json.dumps(sel)}); return !!e && e[{json.dumps(name)}] === {json.dumps(value)} }})()'
+    expr = f'(() => {{ const e = {_query(sel)}; return !!e && e[{json.dumps(name)}] === {json.dumps(value)} }})()'
     return await self.wait_for(expr, sid, timeout)
 
 # %% #9b976ce3

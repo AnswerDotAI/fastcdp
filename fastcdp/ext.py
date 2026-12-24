@@ -21,7 +21,9 @@ def _probe_ok(conn, req):
 
 class ExtChannel:
     "Accept an extension connection and exchange JSON frames in both directions."
-    def __init__(self): self._replies,self.events,self._id = {},asyncio.Queue(),0
+    def __init__(self):
+        self._replies,self.events,self._id = {},asyncio.Queue(),0
+        self._ws,self._peer = None,asyncio.Event()
 
     @classmethod
     async def listen(cls,
@@ -32,7 +34,6 @@ class ExtChannel:
         "Start listening for the extension to dial `ws://host:port/?token=`"
         self = cls()
         self._token = token
-        self._peer = asyncio.get_running_loop().create_future()
         self._server = await websockets.serve(self._handler, host, port, process_request=_probe_ok)
         return self
 
@@ -40,7 +41,7 @@ class ExtChannel:
         q = dict(parse_qsl(urlparse(ws.request.path).query))
         if self._token and q.get('token') != self._token: return await ws.close(4003, 'bad token')
         self._ws = ws
-        if not self._peer.done(): self._peer.set_result(ws)
+        self._peer.set()
         try:
             async for frame in ws:
                 msg = dict2obj(json.loads(frame))
@@ -50,7 +51,7 @@ class ExtChannel:
 
     async def wait_peer(self, timeout:float=None):
         "Wait until an extension has connected"
-        await asyncio.wait_for(asyncio.shield(self._peer), timeout)
+        async with asyncio.timeout(timeout): await self._peer.wait()
 
     async def send(self, **msg): await self._ws.send(json.dumps(msg))
 
@@ -73,7 +74,7 @@ class ExtChannel:
         await self._server.wait_closed()
 
     @property
-    def is_open(self): return getattr(self, '_ws', None) is not None and self._ws.state.name == 'OPEN'
+    def is_open(self): return self._ws is not None and self._ws.state.name == 'OPEN'
 
 # %% #451d9654
 class ExtCDP(CDP):
