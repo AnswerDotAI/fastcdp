@@ -82,6 +82,7 @@ class CDP:
         command_timeout:float=10, # Seconds before an unanswered command raises TimeoutError
     ):
         self._id,self._pending,self._events = 0,{},{}
+        self._dom_text = {}
         store_attr()
 
     def __dir__(self): return sorted(set(super().__dir__()) | _domains.keys())
@@ -164,7 +165,7 @@ async def __call__(self:CDP, method:str, sid:str=None, **params):
 @patch
 async def close(self:CDP):
     "Disconnect and cancel event tasks; leave the browser and its tabs open"
-    for sid in getattr(self, '_dom_text', {}):
+    for sid in self._dom_text:
         try: await self.stop_dom_text(sid=sid)
         except RuntimeError: pass
     self._keep.cancel()
@@ -455,7 +456,7 @@ class Page:
 @patch
 async def close(self:Page):
     "Close this tab, including an attached existing tab; close the connection only when owned"
-    if self.sid in getattr(self.cdp, '_dom_text', {}):
+    if self.sid in self.cdp._dom_text:
         try: await self.cdp.stop_dom_text(sid=self.sid)
         except RuntimeError: pass
     # Ignore errors if already closed
@@ -1342,9 +1343,13 @@ async def console(self:CDP, pattern:str=None, sid:str=None):
 # %% #92b9aec1
 _dom_binding = '__fastcdp_dom_text'
 
-def _dom_rows(buf, sid):
-    buf.items = [m for m in buf.read(sid) if m['params']['name'] == _dom_binding]
-    return buf.items
+class _DomText(_EvtBuf):
+    def __init__(self, cdp, sid):
+        super().__init__(cdp, 'Runtime.bindingCalled')
+        self.sid,self.script = sid,None
+    def put_nowait(self, msg):
+        p = msg['params']
+        if msg.get('sessionId') == self.sid and p['name'] == _dom_binding: self.items.append(p['payload'])
 
 @patch
 async def start_dom_text(self:CDP,
@@ -1353,8 +1358,7 @@ async def start_dom_text(self:CDP,
 ):
     "Start a fresh DOM text history for the top-level document, preserving future records across navigation"
     await self.stop_dom_text(sid=sid)
-    captures = self._dom_text = getattr(self, '_dom_text', {})
-    cap = captures[sid] = AttrDict(buf=_EvtBuf(self, 'Runtime.bindingCalled'), script=None)
+    cap = self._dom_text[sid] = _DomText(self, sid)
     source = r"""(() => {
 if (window !== window.top) return;
 const sel = SEL, seen = new WeakMap();
@@ -1380,7 +1384,7 @@ scan(document);
         await self.runtime.addBinding(sid=sid, name=_dom_binding)
         cap.script = await self.page.addScriptToEvaluateOnNewDocument(sid=sid, source=source, runImmediately=True)
     except BaseException:
-        cap.buf.close()
+        cap.close()
         try: await self.runtime.removeBinding(sid=sid, name=_dom_binding)
         except RuntimeError: pass
         raise
@@ -1391,10 +1395,10 @@ async def dom_text(self:CDP,
     sid:str=None, # Session whose DOM text history to read
 )->list[str]:
     "Texts recorded since `start_dom_text`, including elements removed before this read"
-    cap = self._dom_text[sid]
-    rows = _dom_rows(cap.buf, sid)
-    if clear: cap.buf.items = []
-    return [m['params']['payload'] for m in rows]
+    items = self._dom_text[sid].items
+    texts = items.copy()
+    if clear: items.clear()
+    return texts
 
 @patch
 async def consume_dom_text(self:CDP,
@@ -1402,10 +1406,8 @@ async def consume_dom_text(self:CDP,
     sid:str=None, # Session whose DOM text history to consume
 )->bool: # Whether one matching occurrence was found and removed
     "Consume one occurrence, leaving all other recorded texts and later occurrences intact"
-    cap = self._dom_text[sid]
-    match = first(m for m in _dom_rows(cap.buf, sid) if m['params']['payload'] == text.strip())
-    if match is None: return False
-    cap.buf.items.remove(match)
+    try: self._dom_text[sid].items.remove(text.strip())
+    except ValueError: return False
     return True
 
 @patch
@@ -1413,7 +1415,7 @@ async def stop_dom_text(self:CDP,
     sid:str=None, # Session whose DOM text capture to stop
 ):
     "Stop capture and remove its browser hooks, keeping the recorded history readable"
-    cap = getattr(self, '_dom_text', {}).get(sid)
+    cap = self._dom_text.get(sid)
     if cap is None or cap.script is None: return
     try:
         try: await self.eval('window.__fastcdp_dom_text_observer?.disconnect()', sid=sid)
@@ -1421,7 +1423,7 @@ async def stop_dom_text(self:CDP,
             try: await self.page.removeScriptToEvaluateOnNewDocument(sid=sid, identifier=cap.script)
             finally: await self.runtime.removeBinding(sid=sid, name=_dom_binding)
     finally:
-        cap.buf.close()
+        cap.close()
         cap.script = None
 
 # %% #d096afc1
@@ -1541,7 +1543,7 @@ async def evidence(self:CDP,
         errs = [r for r in await self.requests(pattern, sid=sid) if r[0] >= 400]
         res.append(f'error responses: {errs}')
     if hasattr(self, '_ws'): res.append(f'frames:\n{await self.ws_frames(sid=sid)!r}')
-    if hasattr(self, '_dom_text'):
+    if self._dom_text:
         texts = [text for s in self._dom_text if sid is None or sid == s for text in await self.dom_text(sid=s)]
         res.append(f'dom text: {texts}')
     if text_sel:
