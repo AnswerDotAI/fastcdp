@@ -544,23 +544,18 @@ async def attach_page(self:CDP,
     return await Page.new(tid, self)
 
 # %% #0bf3d185
-_ready_evs = ('Network.requestWillBeSent','Network.loadingFinished','Network.loadingFailed',
-    'Network.webSocketFrameSent','Network.webSocketFrameReceived')
 _nav_evs = ('Page.frameNavigated','Page.navigatedWithinDocument')
 
 
 def _check_wait(wait):
-    if wait not in (None, 'domcontentloaded', 'load', 'idle'): raise ValueError("wait must be 'domcontentloaded', 'load', 'idle', or None")
+    if wait not in (None, 'domcontentloaded', 'load'): raise ValueError("wait must be 'domcontentloaded', 'load', or None")
 
 
 async def _enable_navigation(cdp, sid, wait):
     _check_wait(wait)
     await cdp.page.enable(sid=sid)
-    if wait is None: return nullcontext(),nullcontext()
-    load = cdp.on('Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired')
-    if wait != 'idle': return load,nullcontext()
-    await cdp.network.enable(sid=sid)
-    return load,cdp.on(*_ready_evs)
+    if wait is None: return nullcontext()
+    return cdp.on('Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired')
 
 
 async def _event_wait(q, sid, deadline, pred, what):
@@ -571,44 +566,24 @@ async def _event_wait(q, sid, deadline, pred, what):
                 if (sid is None or m.get('sessionId') == sid) and pred(m): return m
     except TimeoutError as e: raise TimeoutError(f'Timed out waiting for {what}') from e
 
-# %% #c27452f4
-async def _idle_wait(q, sid, deadline, idle_ms):
-    live,clock = set(),asyncio.get_event_loop().time
-    quiet_at = clock() + idle_ms/1000
-    while True:
-        now = clock()
-        if not live and now >= quiet_at: return
-        if now >= deadline: raise TimeoutError(f'Timed out waiting for network idle ({len(live)} requests in flight)')
-        until = deadline if live else min(deadline, quiet_at)
-        try: m = await asyncio.wait_for(q.get(), until-now)
-        except TimeoutError: continue  # Recheck both deadlines.
-        if sid is not None and m.get('sessionId') != sid: continue
-        p = m['params']
-        if m['method'] == 'Network.requestWillBeSent':
-            if p['request']['url'].startswith(('http://','https://')) and p.get('type') not in ('WebSocket','EventSource'): live.add(p['requestId'])
-        else: live.discard(p['requestId'])
-        quiet_at = clock() + idle_ms/1000
-
 # %% #f345a618
 @patch
 async def goto(self:CDP,
     url:str, # URL to navigate to
     sid:str=None, # Session to navigate
-    wait:str|None='load', # 'load' (default), 'domcontentloaded', 'idle', or None
+    wait:str|None='load', # 'load' (default), 'domcontentloaded', or None
     timeout:float=10, # Maximum seconds for navigation and the requested wait
-    idle_ms:int=100, # Quiet time after load when `wait='idle'`
 ):
     """Navigate to `url`, perform the requested wait, and raise on a navigation error.
 
-    `domcontentloaded` waits for initial HTML parsing; `load` waits for document load; `idle` also waits for initial network activity to settle. None guarantees application-specific readiness. Use a content wait for in-place UI updates. `wait=None` skips navigation waiting.
+    `domcontentloaded` waits for initial HTML parsing; `load` waits for document load. For in-place updates, wait for the content you need. `wait=None` skips navigation waiting.
     """
-    load,idle = await _enable_navigation(self, sid, wait)
-    async with load as lq, idle as iq:
+    load = await _enable_navigation(self, sid, wait)
+    async with load as lq:
         async with asyncio.timeout(timeout) as timer: r = await self.page.navigate(sid=sid, url=url)
         if isinstance(r, dict):
             if err := r.get('errorText'): raise RuntimeError(f'navigate {url[:100]}: {err}')
             if lq is not None and r.get('loaderId'): await _event_wait(lq, sid, timer.when(), noop, wait)
-        if iq is not None: await _idle_wait(iq, sid, timer.when(), idle_ms)
 
 # %% #dbca1de3
 @patch
@@ -1188,22 +1163,20 @@ def _nav_url(m, fid):
 @asynccontextmanager
 async def expect_navigation(self:CDP,
     sid:str=None, # Session whose top frame must navigate
-    wait:str|None='load', # 'load', 'domcontentloaded', 'idle', or None to stop after navigation begins
+    wait:str|None='load', # 'load', 'domcontentloaded', or None to stop after navigation begins
     timeout:float=10, # Maximum seconds for the action and requested wait
-    idle_ms:int=100, # Quiet time after load when `wait='idle'`
 ):
     """An async context manager that subscribes before an action and requires a top-frame navigation.
 
     Put the action inside `async with page.expect_navigation():`. On exit, perform the requested wait. In-place updates need content waits instead. Starting this context after the action can miss its events.
     """
-    load,idle = await _enable_navigation(self, sid, wait)
+    load = await _enable_navigation(self, sid, wait)
     fid = (await self.page.getFrameTree(sid=sid))['frame']['id']
-    async with self.on(*_nav_evs) as nq, load as lq, idle as iq:
+    async with self.on(*_nav_evs) as nq, load as lq:
         async with asyncio.timeout(timeout) as timer: yield
         nav = await _event_wait(nq, sid, timer.when(), lambda m: _nav_url(m, fid) is not None, 'navigation')
         if lq is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
             await _event_wait(lq, sid, timer.when(), noop, wait)
-        if iq is not None: await _idle_wait(iq, sid, timer.when(), idle_ms)
 
 @patch
 @delegates(CDP.expect_navigation)
@@ -1244,7 +1217,7 @@ async def navigations(self:CDP,
 
 # %% #d09e0557
 @patch
-async def _go_history(self:CDP, delta:int, sid:str=None, wait:str|None='load', timeout:float=10, idle_ms:int=100)->bool:
+async def _go_history(self:CDP, delta:int, sid:str=None, wait:str|None='load', timeout:float=10)->bool:
     _check_wait(wait)
     h = await self.page.getNavigationHistory(sid=sid)
     idx,entries = h['currentIndex'] + delta, h['entries']
@@ -1252,7 +1225,7 @@ async def _go_history(self:CDP, delta:int, sid:str=None, wait:str|None='load', t
     eid = entries[idx]['id']
     if wait is None: await self.page.navigateToHistoryEntry(sid=sid, entryId=eid)
     else:
-        async with self.expect_navigation(sid=sid, wait=wait, timeout=timeout, idle_ms=idle_ms):
+        async with self.expect_navigation(sid=sid, wait=wait, timeout=timeout):
             await self.page.navigateToHistoryEntry(sid=sid, entryId=eid)
     return True
 
@@ -1269,16 +1242,15 @@ async def go_forward(self:CDP, sid:str=None, **kwargs)->bool:
     return await self._go_history(1, sid=sid, **kwargs)
 
 @patch
-@delegates(CDP.expect_navigation)
 async def reload(self:CDP,
     sid:str=None, # Session to reload
     ignore_cache:bool=False, # Bypass browser cache?
-    wait:str|None='load', # 'load' (default), 'domcontentloaded', 'idle', or None
-    **kwargs
+    wait:str|None='load', # 'load' (default), 'domcontentloaded', or None
+    timeout:float=10, # Maximum seconds for the reload and requested wait
 ):
     "Reload the page and perform the requested wait"
     if wait is None: return await self.page.reload(sid=sid, ignoreCache=ignore_cache)
-    async with self.expect_navigation(sid=sid, wait=wait, **kwargs): await self.page.reload(sid=sid, ignoreCache=ignore_cache)
+    async with self.expect_navigation(sid=sid, wait=wait, timeout=timeout): await self.page.reload(sid=sid, ignoreCache=ignore_cache)
 
 # %% #e7343b80
 @patch

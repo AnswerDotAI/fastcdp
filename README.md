@@ -88,7 +88,7 @@ await page.goto('https://httpbingo.org/forms/post')
 Choose how `goto` waits for navigation:
 
 - By default, it waits for the document's `load` event.
-- `wait='idle'` also waits for initial network activity to settle.
+- `wait='domcontentloaded'` returns when Chrome has parsed the HTML, without waiting for images to load.
 - `wait=None` skips the navigation wait. Use a subsequent content wait to check application-specific readiness.
 
 `wait_for_selector` waits for an element. `wait_for` waits for a JavaScript expression to become truthy and returns its value:
