@@ -21,7 +21,7 @@ from collections.abc import Callable
 from html.parser import HTMLParser
 from tempfile import TemporaryDirectory
 from importlib.resources import files
-from .setup import testing_chrome, _installed_chrome
+from .setup import testing_chrome, _installed_chrome, _launch_flags
 
 # %% #930c2391
 if '__file__' not in globals():
@@ -189,7 +189,7 @@ def chrome_bin():
 
 # %% #a4a89507
 def _chrome_flags(d, headless, window_size, args):
-    flags = [f'--user-data-dir={d}', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check']
+    flags = _launch_flags(0, d)
     if headless: flags.append('--headless=new')
     if window_size: flags.append(f'--window-size={window_size[0]},{window_size[1]}')
     if _in_container(): flags += ['--no-sandbox', '--disable-dev-shm-usage']
@@ -812,8 +812,9 @@ async def sel_node(self:CDP, sel:str, sid:str=None)->int:
     return nid
 
 @patch
-async def sel_backend_id(self:CDP, sel:str, sid:str=None)->int:
-    "Backend node id of the first element matching CSS selector `sel`, for `click` and friends"
+async def sel_backend_id(self:CDP, sel:str|int|AXNode, sid:str=None)->int:
+    "Resolve a CSS selector or `AXNode` to a backend node id, or return a supplied id."
+    if not isinstance(sel, str): return _target(sel)
     node = await self.DOM.describeNode(sid=sid, nodeId=await self.sel_node(sel, sid=sid))
     return node['backendNodeId']
 
@@ -867,9 +868,7 @@ async def js_node(self:CDP,
     sid:str=None, # Session the node lives in
 ):
     "Call function `fn` on a DOM node, returning the protocol result"
-    target = _target(target)
-    if isinstance(target, str): target = await self.sel_backend_id(target, sid=sid)
-    obj = await self.DOM.resolveNode(sid=sid, backendNodeId=target)
+    obj = await self.DOM.resolveNode(sid=sid, backendNodeId=await self.sel_backend_id(target, sid=sid))
     return await self.runtime.callFunctionOn(sid=sid, functionDeclaration=fn, objectId=obj['objectId'])
 
 @patch
@@ -887,6 +886,8 @@ async def _node_center(self:CDP, backendNodeId:int, sid:str=None):
     q = (await self.DOM.getBoxModel(sid=sid, backendNodeId=backendNodeId))['content']
     return (q[0]+q[4])/2, (q[1]+q[5])/2
 
+_after_scroll = 'new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))'
+
 @patch
 async def scroll_to(self:CDP,
     target:str|int|AXNode, # CSS selector, backend node id, or `AXNode`
@@ -894,12 +895,11 @@ async def scroll_to(self:CDP,
 ):
     "Scroll a node to the center of the viewport, and wait for the frame that composites the scroll"
     await self.js_node_run('this.scrollIntoView({block: "center", behavior: "instant"})', target, sid=sid)
-    await self.eval('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))', sid=sid)
+    await self.eval(_after_scroll, sid=sid)
 
 @patch
 async def _scroll_center(self:CDP, target:str|int|AXNode, sid:str=None):
-    bid = _target(target)
-    if isinstance(bid, str): bid = await self.sel_backend_id(bid, sid=sid)
+    bid = await self.sel_backend_id(target, sid=sid)
     await self.scroll_to(bid, sid=sid)
     return await self._node_center(bid, sid)
 
@@ -939,7 +939,7 @@ async def scroll(self:CDP,
         if x is None: x = cx
         if y is None: y = cy
     await self.mouse('mouseWheel', x, y, sid=sid, modifiers=modifiers, dx=dx, dy=dy)
-    await self.eval('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))', sid=sid)
+    await self.eval(_after_scroll, sid=sid)
 
 # %% #d3219598
 async def _bounded(action, name, timeout):
@@ -948,10 +948,7 @@ async def _bounded(action, name, timeout):
 
 @patch
 async def _hover_center(self:CDP, target, sid:str=None):
-    target = _target(target)
-    async def resolve():
-        if callable(target): return _target(await target())
-        return await self.sel_backend_id(target, sid=sid) if isinstance(target, str) else target
+    async def resolve(): return _target(await target()) if callable(target) else await self.sel_backend_id(target, sid=sid)
     bid = await resolve()
     while True:
         try:

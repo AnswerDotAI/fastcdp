@@ -9,7 +9,7 @@ Disposable `CDP.testing()` sessions use a separately downloaded Chrome for Testi
 # - order: 2
 # - title: Browser setup
 
-import json, plistlib, platform, shutil, subprocess, httpx
+import plistlib, platform, shutil, subprocess, httpx
 from importlib.resources import files
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
@@ -51,10 +51,9 @@ _MAC_LAUNCHER_M = r'''
 #include <unistd.h>
 
 static int has_arg(int argc, char **argv, const char *p) {
-    size_t n = strlen(p);
-    int pfx = n > 0 && p[n - 1] == '=';
+    const char *eq = strchr(p, '=');
     for (int i = 1; i < argc; i++)
-        if (pfx ? strncmp(argv[i], p, n) == 0 : strcmp(argv[i], p) == 0) return 1;
+        if (eq ? strncmp(argv[i], p, eq - p + 1) == 0 : strcmp(argv[i], p) == 0) return 1;
     return 0;
 }
 
@@ -73,16 +72,17 @@ static int needs_icon(NSString *appPath, NSString *ic) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *srcApp = @(SRC_APP);
+        NSDictionary *config = NSBundle.mainBundle.infoDictionary[@"FastCDP"];
+        NSString *srcApp = config[@"source"];
         NSString *appName = srcApp.lastPathComponent;
         NSString *ic = [[NSBundle mainBundle] pathForResource:@"icon" ofType:@"icns"];
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[srcApp stringByAppendingPathComponent:@"Contents/Info.plist"]];
         NSString *ver = [info[@"CFBundleShortVersionString"] description] ?: [info[@"CFBundleVersion"] description] ?: @"current";
         ver = [ver stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
-        NSString *cacheRoot = @(CACHE_ROOT);
+        NSString *cacheRoot = config[@"cache"];
         NSString *verDir = [cacheRoot stringByAppendingPathComponent:ver];
         NSString *cloneApp = [verDir stringByAppendingPathComponent:appName];
-        NSString *exePath = [[cloneApp stringByAppendingPathComponent:@"Contents/MacOS"] stringByAppendingPathComponent:@(TARGET_EXE)];
+        NSString *exePath = [[cloneApp stringByAppendingPathComponent:@"Contents/MacOS"] stringByAppendingPathComponent:config[@"executable"]];
 
         if (![fm isExecutableFileAtPath:exePath]) {
             [fm createDirectoryAtPath:cacheRoot withIntermediateDirectories:YES attributes:nil error:nil];
@@ -119,14 +119,13 @@ int main(int argc, char **argv) {
         }
 
         const char *target = strdup(exePath.fileSystemRepresentation);
-        char **nargv = calloc((size_t)argc + 8, sizeof(char *));
+        NSArray<NSString *> *defaults = config[@"args"];
+        char **nargv = calloc((size_t)argc + defaults.count + 1, sizeof(char *));
         if (!target || !nargv) return 1;
         int k = 0;
         nargv[k++] = (char *)target;
-        if (!has_arg(argc, argv, "--remote-debugging-port=")) nargv[k++] = (char *)PORT_FLAG;
-        if (!has_arg(argc, argv, "--user-data-dir=")) nargv[k++] = (char *)PROFILE_FLAG;
-        if (!has_arg(argc, argv, "--no-first-run")) nargv[k++] = "--no-first-run";
-        if (!has_arg(argc, argv, "--no-default-browser-check")) nargv[k++] = "--no-default-browser-check";
+        for (NSString *arg in defaults)
+            if (!has_arg(argc, argv, arg.UTF8String)) nargv[k++] = (char *)arg.UTF8String;
         for (int i = 1; i < argc; i++) nargv[k++] = argv[i];
         execv(target, nargv);
         return 1;
@@ -143,6 +142,11 @@ def _mac_info(app):
     plist = app/'Contents/Info.plist'
     return plistlib.loads(plist.read_bytes()) if plist.is_file() else {}
 
+
+def _launch_flags(port, profile):
+    return [f'--remote-debugging-port={port}', f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check']
+
+def _shortcut_flags(port, profile): return ' '.join(_launch_flags(port, f'"{profile}"'))
 
 def _mac_app(chrome, name, port, profile, dest, register=True):
     """Build a native macOS `.app` launcher that auto-syncs an APFS clone of `chrome`'s `.app` with our icon.
@@ -179,13 +183,11 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
         contents = tmp_app/'Contents'
         (contents/'MacOS').mkdir(parents=True)
         (contents/'Resources').mkdir(parents=True)
-        defs = dict(SRC_APP=src_app, TARGET_EXE=chrome.name, CACHE_ROOT=cache,
-            PORT_FLAG=f'--remote-debugging-port={port}', PROFILE_FLAG=f'--user-data-dir={profile}')
-        flags = [f'-D{k}={json.dumps(str(v), ensure_ascii=False)}' for k,v in defs.items()]
         subprocess.run(['/usr/bin/clang', '-O2', '-Wall', '-Wextra', '-fobjc-arc', '-framework', 'AppKit',
-            *flags, '-x', 'objective-c', '-', '-o', contents/'MacOS'/ident], input=_MAC_LAUNCHER_M.encode(), check=True)
+            '-x', 'objective-c', '-', '-o', contents/'MacOS'/ident], input=_MAC_LAUNCHER_M.encode(), check=True)
         shutil.copy(files('fastcdp')/'icons/cdp-chrome.icns', contents/'Resources/icon.icns')
         plist = dict(CFBundleIdentifier=f'ai.answer.fastcdp.{ident}', CFBundleName=name, CFBundleDisplayName=name,
+            FastCDP=dict(source=str(src_app), executable=chrome.name, cache=str(cache), args=_launch_flags(port, profile)),
             CFBundleExecutable=ident, CFBundleIconFile='icon.icns', CFBundlePackageType='APPL', CFBundleSignature='????',
             CFBundleInfoDictionaryVersion='6.0', CFBundleShortVersionString=src_info.get('CFBundleShortVersionString', '1.0'),
             CFBundleVersion=src_info.get('CFBundleVersion', '1.0'),
@@ -214,7 +216,7 @@ def _linux_app(chrome, name, port, profile, dest):
     desk.write_text(rf'''[Desktop Entry]
 Type=Application
 Name={name}
-Exec="{chrome}" --remote-debugging-port={port} --user-data-dir="{profile}" --no-first-run --no-default-browser-check
+Exec="{chrome}" {_shortcut_flags(port, profile)}
 Icon=cdp-chrome
 Terminal=false
 Categories=Development;
@@ -231,7 +233,7 @@ def _win_app(chrome, name, port, profile, dest):
     lnk = dest/f'{name}.lnk'
     ps = rf'''$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}')
 $s.TargetPath = '{chrome}'
-$s.Arguments = '--remote-debugging-port={port} --user-data-dir="{profile}" --no-first-run --no-default-browser-check'
+$s.Arguments = '{_shortcut_flags(port, profile)}'
 $s.IconLocation = '{ic}'
 $s.Save()'''
     subprocess.run(['powershell', '-NoProfile', '-Command', ps], check=True)
