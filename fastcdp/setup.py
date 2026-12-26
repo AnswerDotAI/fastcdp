@@ -148,6 +148,11 @@ def _launch_flags(port, profile):
 
 def _shortcut_flags(port, profile): return ' '.join(_launch_flags(port, f'"{profile}"'))
 
+def _copy_icon(dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(files('fastcdp')/f'icons/cdp-chrome{dest.suffix}', dest)
+    return dest
+
 def _mac_app(chrome, name, port, profile, dest, register=True):
     """Build a native macOS `.app` launcher that auto-syncs an APFS clone of `chrome`'s `.app` with our icon.
 
@@ -182,10 +187,9 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
         tmp_app = Path(tmp)/app.name
         contents = tmp_app/'Contents'
         (contents/'MacOS').mkdir(parents=True)
-        (contents/'Resources').mkdir(parents=True)
         subprocess.run(['/usr/bin/clang', '-O2', '-Wall', '-Wextra', '-fobjc-arc', '-framework', 'AppKit',
             '-x', 'objective-c', '-', '-o', contents/'MacOS'/ident], input=_MAC_LAUNCHER_M.encode(), check=True)
-        shutil.copy(files('fastcdp')/'icons/cdp-chrome.icns', contents/'Resources/icon.icns')
+        _copy_icon(contents/'Resources/icon.icns')
         plist = dict(CFBundleIdentifier=f'ai.answer.fastcdp.{ident}', CFBundleName=name, CFBundleDisplayName=name,
             FastCDP=dict(source=str(src_app), executable=chrome.name, cache=str(cache), args=_launch_flags(port, profile)),
             CFBundleExecutable=ident, CFBundleIconFile='icon.icns', CFBundlePackageType='APPL', CFBundleSignature='????',
@@ -208,9 +212,7 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
 
 def _linux_app(chrome, name, port, profile, dest):
     dest = dest or Path.home()/'.local/share'
-    ic = dest/'icons/hicolor/256x256/apps/cdp-chrome.png'
-    ic.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(files('fastcdp')/'icons/cdp-chrome.png', ic)
+    ic = _copy_icon(dest/'icons/hicolor/256x256/apps/cdp-chrome.png')
     desk = dest/'applications'/f'{_ident(name)}.desktop'
     desk.parent.mkdir(parents=True, exist_ok=True)
     desk.write_text(rf'''[Desktop Entry]
@@ -226,9 +228,7 @@ Categories=Development;
 
 def _win_app(chrome, name, port, profile, dest):
     dest = dest or Path(os.environ['APPDATA'])/'Microsoft/Windows/Start Menu/Programs'
-    ic = profile/'cdp-chrome.ico'
-    ic.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(files('fastcdp')/'icons/cdp-chrome.ico', ic)
+    ic = _copy_icon(profile/'cdp-chrome.ico')
     dest.mkdir(parents=True, exist_ok=True)
     lnk = dest/f'{name}.lnk'
     ps = rf'''$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}')

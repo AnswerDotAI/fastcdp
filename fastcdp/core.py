@@ -897,12 +897,6 @@ async def scroll_to(self:CDP,
     await self.js_node_run('this.scrollIntoView({block: "center", behavior: "instant"})', target, sid=sid)
     await self.eval(_after_scroll, sid=sid)
 
-@patch
-async def _scroll_center(self:CDP, target:str|int|AXNode, sid:str=None):
-    bid = await self.sel_backend_id(target, sid=sid)
-    await self.scroll_to(bid, sid=sid)
-    return await self._node_center(bid, sid)
-
 # %% #3065312a
 @patch
 async def mouse(self:CDP,
@@ -947,7 +941,7 @@ async def _bounded(action, name, timeout):
     except TimeoutError as e: raise TimeoutError(f'{name} timed out after {timeout:g}s') from e
 
 @patch
-async def _hover_center(self:CDP, target, sid:str=None):
+async def _scroll_center(self:CDP, target, sid:str=None, *, hover=True):
     async def resolve(): return _target(await target()) if callable(target) else await self.sel_backend_id(target, sid=sid)
     bid = await resolve()
     while True:
@@ -956,6 +950,7 @@ async def _hover_center(self:CDP, target, sid:str=None):
             await self.scroll_to(bid, sid=sid)
             new_bid = await resolve()
             if new_bid == bid and pos == await self._node_center(bid, sid):
+                if not hover: return pos
                 x,y = pos
                 await self.mouse('mouseMoved', x, y, sid=sid)
                 new_bid = await resolve()
@@ -974,7 +969,7 @@ async def hover(self:CDP,
     timeout:float=5, # Maximum seconds for the whole hover
 ):
     "Scroll a node into view and move the mouse to its center, firing its hover events and CSS `:hover`"
-    await _bounded(self._hover_center(target, sid), 'hover', timeout)
+    await _bounded(self._scroll_center(target, sid), 'hover', timeout)
 
 @patch
 async def click(self:CDP,
@@ -989,7 +984,7 @@ async def click(self:CDP,
         if isinstance(target, tuple):
             x,y = target
             await self.mouse('mouseMoved', x, y, sid=sid)
-        else: x,y = await self._hover_center(target, sid)
+        else: x,y = await self._scroll_center(target, sid)
         mods = 8 if shift else 0
         for t in ('mousePressed', 'mouseReleased'): await self.mouse(t, x, y, sid=sid, button=button, modifiers=mods)
     await _bounded(_click(), 'click', timeout)
@@ -1015,8 +1010,15 @@ class AXScope:
         timeout:float=5, # Maximum seconds for the whole click, including lookup
     ):
         "Wait for the first matching control to be enabled and click it once."
+        await self._activate(self.cdp.click, role, name, pred, timeout)
+
+    async def tap(self, role:str=None, name:str|re.Pattern=None, pred:callable=None, timeout:float=5):
+        "Wait for the first matching control to be enabled and tap it once without hovering."
+        await self._activate(self.cdp.tap, role, name, pred, timeout)
+
+    async def _activate(self, action, role, name, pred, timeout):
         async def resolve(): return await self._lookup(role, name, pred, timeout, action=True)
-        await self.cdp.click(resolve, sid=self.sid, timeout=timeout)
+        await action(resolve, sid=self.sid, timeout=timeout)
 
 @patch
 def ax(self:CDP,
@@ -1031,13 +1033,13 @@ def ax(self:CDP,
 # %% #67fddc8c
 @patch
 async def tap(self:CDP,
-    target:str|int|AXNode, # CSS selector, backend node id, or `AXNode`
+    target:str|int|AXNode|Callable, # CSS selector, backend node id, `AXNode`, or async lookup
     sid:str=None, # Session the node lives in
     timeout:float=5, # Maximum seconds for the whole tap
 ):
     "Activate with a trusted tap without mouse hover; inspect the page before retrying a timeout"
     async def _tap():
-        x,y = await self._scroll_center(target, sid)
+        x,y = await self._scroll_center(target, sid, hover=False)
         await self.input.synthesizeTapGesture(sid=sid, x=x, y=y)
     await _bounded(_tap(), 'tap', timeout)
 
@@ -1635,7 +1637,7 @@ async def drop_files(self:CDP,
 ):
     "Drop files onto a node with native drag events"
     async def _drop():
-        x,y = await self._hover_center(target, sid)
+        x,y = await self._scroll_center(target, sid)
         data = dict(items=[], files=[str(p) for p in paths], dragOperationsMask=1)
         for typ in ('dragEnter', 'dragOver', 'drop'): await self.input.dispatchDragEvent(sid=sid, type=typ, x=x, y=y, data=data)
     await _bounded(_drop(), 'drop_files', timeout)
