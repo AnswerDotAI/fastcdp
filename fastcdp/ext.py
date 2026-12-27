@@ -124,6 +124,9 @@ class ExtCDP(CDP):
 
     async def close(self):
         "Disconnect the channel and cancel event tasks. Leave the user's tabs and browser open."
+        for page in self._recording.copy():
+            try: await page.stop_dom_text()
+            except RuntimeError: pass
         self._pump.cancel()
         if (t := getattr(self, '_dialog_task', None)): t.cancel()
         await self.chan.close()
@@ -136,6 +139,7 @@ class ExtPage(Page):
     "Control a browser tab through the extension's `Page` interface."
     async def close(self):
         "Close this tab, even if it existed before attachment. Leave the connection open."
+        await self._release()
         try: await self.cdp._action('close-tab', tabId=self.t)
         except RuntimeError: pass
 
