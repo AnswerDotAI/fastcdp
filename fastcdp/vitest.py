@@ -113,13 +113,7 @@ async def _node(self:Vitest, msg, options):
     expr = rf"""[...document.querySelectorAll('iframe[data-vitest]')]
         .find(f => new URL(f.src).searchParams.get('iframeId') === {json.dumps(msg.testPath)})
         .contentWindow.__fastcdp_find({json.dumps(target['selector'])}, {json.dumps(find)})"""
-    r = await p.runtime.evaluate(expression=expr, awaitPromise=True)
-    if 'exceptionDetails' in r:
-        e = r['exceptionDetails']
-        raise RuntimeError(e.get('exception', {}).get('description', e['text']))
-    obj = r['objectId']
-    try: return (await p.DOM.describeNode(objectId=obj))['backendNodeId']
-    finally: await p.runtime.releaseObject(objectId=obj)
+    return await p.eval_node(expr)
 
 # %% #60d5caab
 @patch
@@ -172,10 +166,7 @@ async def _action(self:Vitest, m):
     if action == 'type':
         if not options.get('skipClick'): await p.DOM.focus(backendNodeId=target)
         return await self._keyboard(m.actions, options.get('unreleased', []), not options.get('skipAutoClose', False))
-    box = (await p.DOM.getBoxModel(backendNodeId=target))['border']
-    xs,ys = box[::2],box[1::2]
-    return await p.page.captureScreenshot(clip=dict(x=min(xs), y=min(ys), width=max(xs)-min(xs), height=max(ys)-min(ys), scale=1),
-        captureBeyondViewport=True)
+    return await p.capture(target)
 
 # %% #3405d5c2
 async def _serve_bridge(port:int):

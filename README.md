@@ -70,15 +70,15 @@ pg['title']
 
 ```python
 tid = pg['targetId']
-sid = await cdp.attach(tid)
-await cdp.eval('document.title', sid)
+page = await cdp.attach_page(tid)
+await page.title()
 ```
 
 ```output
 '8. Database Transactions — PlanetScale'
 ```
 
-[`Page`](https://AnswerDotAI.github.io/fastcdp/core.html#page) holds a tab's session. Its helpers bind `sid`. Read `doc(page)` to discover those helpers and protocol domains, then `doc(page.goto)` or `doc(page.DOM.focus)` for a selected operation. Connection-wide operations such as creating tabs remain on `page.cdp`:
+[`Page`](https://AnswerDotAI.github.io/fastcdp/core.html#page) holds a tab's session. Use its methods to work in that tab. Read `doc(page)` to discover those helpers and protocol domains, then `doc(page.goto)` or `doc(page.DOM.focus)` for a selected operation. Connection-wide operations such as creating tabs remain on `page.cdp`:
 
 ```python
 page = await cdp.new_page()
@@ -181,7 +181,7 @@ Choose the input method according to the interaction you need:
 await page.click_and_wait(root.find_id('button', 'Submit order'))
 ```
 
-When using `page.New()`, `close()` also shuts down the CDP websocket.
+When using [`Page.new()`](https://AnswerDotAI.github.io/fastcdp/core.html#page.new), `close()` also shuts down the CDP websocket.
 
 ```python
 await page.close()
