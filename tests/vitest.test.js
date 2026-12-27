@@ -16,7 +16,9 @@ test('native typing, shortcuts, focus and click', async ({ onTestFinished }) => 
   await code.fill('original')
   await userEvent.type(code, ' text\nnext')
   await expect.element(code).toHaveValue('original text\nnext')
-  await userEvent.keyboard(navigator.platform.includes('Mac') ? '{Meta>}a{/Meta}' : '{Control>}a{/Control}')
+  const mod = navigator.platform.includes('Mac') ? 'Meta' : 'Control'
+  await userEvent.keyboard(`{${mod}>}`)
+  await userEvent.keyboard(`a{/${mod}}`)
   await userEvent.type(code, '41 + 1')
   await userEvent.tab()
   await expect.element(page.getByRole('button', { name: 'Run' })).toHaveFocus()
