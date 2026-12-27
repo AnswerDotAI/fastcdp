@@ -1,6 +1,6 @@
 {
   "name": "fastcdp-vitest",
-  "version": "0.0.49",
+  "version": "0.0.50",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -9,7 +9,10 @@
   "type": "module",
   "packageManager": "pnpm@10.34.9",
   "exports": "./fastcdp/vitest-provider.mjs",
-  "files": ["fastcdp/vitest-provider.mjs", "fastcdp/vitest-locators.mjs"],
+  "files": [
+    "fastcdp/vitest-provider.mjs",
+    "fastcdp/vitest-locators.mjs"
+  ],
   "peerDependencies": {
     "@vitest/browser": "^5.1.0",
     "vitest": "^5.1.0"
