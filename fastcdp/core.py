@@ -1239,18 +1239,34 @@ async def wait(self:AXScope,
     return await self._lookup(role, name, pred, timeout)
 
 # %% #37e1324c
+async def _wait_pages(cdp, select, what, timeout, previous=None):
+    async def changed():
+        if (value := select(await cdp.pages)) != previous: return (value,)  # None is a result when a tab closes
+    result, = await wait_until(changed, what, timeout)
+    return result
+
 @patch
 async def wait_for_new_page(self:CDP,
-    existing, # Page target rows or target IDs captured before the opening action
+    existing, # Page target rows or target IDs to exclude
     timeout:float=10, # Seconds to wait before raising
-    opener:str=None, # Target ID of the page opening the new tab (page.t); None accepts any new page
+    opener:str=None, # Target ID of the page opening the new tab (page.t)
+    url:str=None, # Exact URL the tab must reach
 ):
-    "Wait for a page absent from `existing`, attach it, and return its `Page`"
+    "Attach to the first page outside `existing` that matches the supplied opener and URL."
     known = {getattr(p, 'targetId', p) for p in existing}
-    async def _found():
-        return first(p for p in await self.pages if p.targetId not in known and (opener is None or p.get('openerId') == opener))
-    t = await wait_until(_found, 'a new page', timeout)
-    return await self.attach_page(t.targetId)
+    def find(pages):
+        return first(p.targetId for p in pages if p.targetId not in known
+                     and (opener is None or p.get('openerId') == opener) and (url is None or p.url == url))
+    return await self.attach_page(await _wait_pages(self, find, 'a new page', timeout))
+
+@patch
+async def expect_url_change(self:Page, action, *args, timeout:float=10)->str|None:
+    "Run `await action(*args)` on an open tab. Return the changed URL or None on tab closure. Keep the CDP connection open."
+    def url(pages): return first(p.url for p in pages if p.targetId == self.t)
+    previous = url(await self.cdp.pages)
+    if previous is None: raise RuntimeError('Expected an open tab')
+    await action(*args)
+    return await _wait_pages(self.cdp, url, 'a URL change or tab closure', timeout, previous)
 
 @patch
 async def expect_popup(self:Page, action, *args, timeout:float=10)->Page:

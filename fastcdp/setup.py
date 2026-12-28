@@ -153,6 +153,33 @@ def _copy_icon(dest):
     shutil.copy(files('fastcdp')/f'icons/cdp-chrome{dest.suffix}', dest)
     return dest
 
+def _build_mac_launcher(tmp_app, chrome, flags):
+    chrome = Path(chrome).resolve()
+    src_app = chrome.parents[2]
+    if src_app.suffix != '.app' or not src_app.is_dir(): raise ValueError(f'Expected an executable inside a .app bundle, got {chrome}')
+    if subprocess.run(['xcode-select', '-p'], capture_output=True).returncode != 0:
+        raise RuntimeError('Xcode Command Line Tools are required on macOS (run: xcode-select --install)')
+    name = tmp_app.stem
+    ident = _ident(name) or 'cdp-chrome'
+    cache = (Path.home()/'.cache/fastcdp/mac-apps'/ident).resolve()
+    src_info = _mac_info(src_app)
+    contents = tmp_app/'Contents'
+    (contents/'MacOS').mkdir(parents=True)
+    subprocess.run(['/usr/bin/clang', '-O2', '-Wall', '-Wextra', '-fobjc-arc', '-framework', 'AppKit',
+        '-x', 'objective-c', '-', '-o', contents/'MacOS'/ident], input=_MAC_LAUNCHER_M.encode(), check=True)
+    _copy_icon(contents/'Resources/icon.icns')
+    plist = dict(CFBundleIdentifier=f'ai.answer.fastcdp.{ident}', CFBundleName=name, CFBundleDisplayName=name,
+        FastCDP=dict(source=str(src_app), executable=chrome.name, cache=str(cache), args=flags),
+        CFBundleExecutable=ident, CFBundleIconFile='icon.icns', CFBundlePackageType='APPL', CFBundleSignature='????',
+        CFBundleInfoDictionaryVersion='6.0', CFBundleShortVersionString=src_info.get('CFBundleShortVersionString', '1.0'),
+        CFBundleVersion=src_info.get('CFBundleVersion', '1.0'),
+        LSMinimumSystemVersion=src_info.get('LSMinimumSystemVersion', '12.0'), NSHighResolutionCapable=True)
+    (contents/'Info.plist').write_bytes(plistlib.dumps(plist))
+    (contents/'PkgInfo').write_bytes(b'APPL????')
+    subprocess.run(['codesign', '--force', '--sign', '-', tmp_app], check=True, capture_output=True)
+    return plist['CFBundleIdentifier']
+
+
 def _mac_app(chrome, name, port, profile, dest, register=True):
     """Build a native macOS `.app` launcher that auto-syncs an APFS clone of `chrome`'s `.app` with our icon.
 
@@ -172,35 +199,14 @@ def _mac_app(chrome, name, port, profile, dest, register=True):
     ```
     """
     if not name or '/' in name: raise ValueError('Launcher name must be a single filename')
-    chrome = Path(chrome).resolve()
-    src_app = chrome.parents[2]
-    if src_app.suffix != '.app' or not src_app.is_dir(): raise ValueError(f'Expected an executable inside a .app bundle, got {chrome}')
-    if subprocess.run(['xcode-select', '-p'], capture_output=True).returncode != 0:
-        raise RuntimeError('Xcode Command Line Tools are required on macOS (run: xcode-select --install)')
     dest = dest or _mac_dest()
     dest.mkdir(parents=True, exist_ok=True)
-    ident = _ident(name) or 'cdp-chrome'
-    cache = (Path.home()/'.cache/fastcdp/mac-apps'/ident).resolve()
-    src_info = _mac_info(src_app)
     app = dest/f'{name}.app'
     with TemporaryDirectory(prefix='.fastcdp-', dir=dest) as tmp:
         tmp_app = Path(tmp)/app.name
-        contents = tmp_app/'Contents'
-        (contents/'MacOS').mkdir(parents=True)
-        subprocess.run(['/usr/bin/clang', '-O2', '-Wall', '-Wextra', '-fobjc-arc', '-framework', 'AppKit',
-            '-x', 'objective-c', '-', '-o', contents/'MacOS'/ident], input=_MAC_LAUNCHER_M.encode(), check=True)
-        _copy_icon(contents/'Resources/icon.icns')
-        plist = dict(CFBundleIdentifier=f'ai.answer.fastcdp.{ident}', CFBundleName=name, CFBundleDisplayName=name,
-            FastCDP=dict(source=str(src_app), executable=chrome.name, cache=str(cache), args=_launch_flags(port, profile)),
-            CFBundleExecutable=ident, CFBundleIconFile='icon.icns', CFBundlePackageType='APPL', CFBundleSignature='????',
-            CFBundleInfoDictionaryVersion='6.0', CFBundleShortVersionString=src_info.get('CFBundleShortVersionString', '1.0'),
-            CFBundleVersion=src_info.get('CFBundleVersion', '1.0'),
-            LSMinimumSystemVersion=src_info.get('LSMinimumSystemVersion', '12.0'), NSHighResolutionCapable=True)
-        (contents/'Info.plist').write_bytes(plistlib.dumps(plist))
-        (contents/'PkgInfo').write_bytes(b'APPL????')
-        subprocess.run(['codesign', '--force', '--sign', '-', tmp_app], check=True, capture_output=True)
+        bundle_id = _build_mac_launcher(tmp_app, chrome, _launch_flags(port, profile))
         if app.exists():
-            if _mac_info(app).get('CFBundleIdentifier') != plist['CFBundleIdentifier']: raise FileExistsError(app)
+            if _mac_info(app).get('CFBundleIdentifier') != bundle_id: raise FileExistsError(app)
             shutil.rmtree(app)
         tmp_app.rename(app)
     os.utime(app, None)

@@ -168,9 +168,9 @@ class ExtTargets(list):
         return '\n'.join(f"{t.tabId} {'*' if t.get('attached') else ' '} {truncstr(t.get('title') or '', 40)} {(t.get('url') or '')[:70]}" for t in self)
 
 @patch(as_prop=True)
-async def pages(self:ExtCDP)->ExtTargets: # Rows with `tabId`, `id`, `title`, `url`, ...; `*` marks debugger-attached
+async def pages(self:ExtCDP)->ExtTargets: # Rows with `targetId` (= `tabId`), `id`, `title`, `url`, ...; `*` marks debugger-attached
     "The browser's open tabs"
-    return ExtTargets(AttrDict(t) for t in await self._action('get-targets') if t.get('type')=='page')
+    return ExtTargets(AttrDict(t, targetId=t['tabId']) for t in await self._action('get-targets') if t.get('type')=='page')
 
 @patch
 async def active_page(self:ExtCDP):
