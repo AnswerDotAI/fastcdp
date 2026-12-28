@@ -48,8 +48,11 @@ class FastCDPProvider {
     const command = (action, payload) => async (context, ...args) => this.call(action, {
       sessionId: context.sessionId, testPath: context.testPath, ...payload(...args),
     })
+    const click = count => command('click', (target, options) => { checkOptions(options, ['button']); return { target, options, count } })
     const commands = {
-      click: command('click', (target, options) => { checkOptions(options); return { target, options } }),
+      click: click(1),
+      dblClick: click(2),
+      tripleClick: click(3),
       hover: command('hover', (target, options) => { checkOptions(options); return { target, options } }),
       clear: command('clear', (target, options) => { checkOptions(options); return { target, options } }),
       fill: command('fill', (target, text, options) => { checkOptions(options); return { target, text, options } }),

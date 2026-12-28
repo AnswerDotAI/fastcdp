@@ -969,6 +969,7 @@ async def click(self:Page,
     timeout:float=5, # Maximum seconds for the whole click
     shift:bool=False, # Hold Shift during the click
     button:str='left', # Mouse button ('left', 'right', 'middle')
+    click_count:int=1, # Number of clicks: 2 for a double-click, 3 for a triple-click
 ):
     "Click with real mouse movement, hover, press and release; inspect the page before retrying a timeout"
     async with _bounded('click', timeout):
@@ -977,7 +978,8 @@ async def click(self:Page,
             await self.mouse('mouseMoved', x, y)
         else: x,y = await self._scroll_center(target)
         mods = 8 if shift else 0
-        for t in ('mousePressed', 'mouseReleased'): await self.mouse(t, x, y, button=button, modifiers=mods)
+        for n in range(1, click_count+1):
+            for t in ('mousePressed', 'mouseReleased'): await self.mouse(t, x, y, button=button, click_count=n, modifiers=mods)
 
 # %% #bde15213
 class AXScope:

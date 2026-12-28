@@ -4,7 +4,7 @@
 
 Install `vite-plus`, `@vitest/browser`, and `fastcdp-vitest` in your JavaScript project. Import `fastcdp` from `fastcdp-vitest` in `vite.config.js` and configure Browser Mode with `provider: fastcdp()` and one `{ browser: 'chromium' }` instance. Run `vp test` or `vp test watch` directly (the provider spawns `fastcdp-vitest-bridge` automatically), or drive runs from Python with `Vitest`.
 
-Use ordinary `vitest-browser-svelte` rendering, Vitest locators and `expect.element`. Clicks, filling, typing, modifier shortcuts and Tab use native Chrome input. Holding non-modifier keys and unsupported action options raise errors. The provider does not install or launch a browser.
+Use ordinary `vitest-browser-svelte` rendering, Vitest locators and `expect.element`. Single, double and triple clicks, the `button` option, filling, typing, modifier shortcuts and Tab use native Chrome input. Holding non-modifier keys and unsupported action options raise errors. The provider does not install or launch a browser.
 
 `run` accepts the same filename filters as `vp test`. It returns Vitest's native JSON report (`testResults`, `numPassedTests`, and so on) with `returncode` and combined `success`. Runner output is in `output`. Repeating `run` reuses the owned tab. The last component remains available for inspection until `close`.
 
@@ -159,7 +159,8 @@ async def _action(self:Vitest, m):
     if action in ('click', 'hover'):
         # Mouse movement can replace the node. Resolve the locator afresh on each attempt.
         resolve = partial(self._node, m, options)
-        return await getattr(p, action)(resolve, timeout=options.get('timeout', 5000)/1000)
+        kw = dict(button=options.get('button', 'left'), click_count=m.get('count', 1)) if action=='click' else {}
+        return await getattr(p, action)(resolve, timeout=options.get('timeout', 5000)/1000, **kw)
     if action not in ('fill', 'clear', 'type', 'screenshot'): raise ValueError(f'Unsupported fastcdp action: {action}')
     target = await self._node(m, options)
     if action in ('fill', 'clear'): return await p.fill_text(target, m.get('text', ''))
