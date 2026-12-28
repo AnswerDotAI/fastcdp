@@ -8,8 +8,8 @@ test('native typing, shortcuts, focus and click', async ({ onTestFinished }) => 
   const button = document.querySelector('button')
   const controller = new AbortController()
   onTestFinished(() => controller.abort())
-  for (const type of ['input', 'keydown', 'click']) {
-    document.addEventListener(type, event => events.push({ type, trusted: event.isTrusted }), { signal: controller.signal })
+  for (const type of ['input', 'keydown', 'click', 'contextmenu']) {
+    document.addEventListener(type, event => { if (type === 'contextmenu') event.preventDefault(); events.push(event) }, { signal: controller.signal })
   }
   button.onclick = () => { document.querySelector('output').textContent = input.value }
   const code = page.getByRole('textbox', { name: 'Code' })
@@ -23,11 +23,12 @@ test('native typing, shortcuts, focus and click', async ({ onTestFinished }) => 
   await userEvent.tab()
   await expect.element(page.getByRole('button', { name: 'Run' })).toHaveFocus()
   await userEvent.keyboard('{Enter}')
-  await expect.element(page.getByRole('status')).toHaveTextContent('41 + 1')
+  const output = page.getByRole('status')
+  await expect.element(output).toHaveTextContent('41 + 1')
   await userEvent.tab({ shift: true })
   await expect.element(code).toHaveFocus()
   await code.clear()
-  await code.fill('42')
+  await code.fill('one two three')
   button.style.cssText = 'display: none; margin-top: 100vh'
   window.addEventListener('scroll', () => {
     const replacement = button.cloneNode(true)
@@ -36,9 +37,16 @@ test('native typing, shortcuts, focus and click', async ({ onTestFinished }) => 
   }, { once: true })
   setTimeout(() => { button.style.display = 'block' }, 300)
   await page.getByRole('button', { name: 'Run', includeHidden: true }).click()
-  await expect.element(page.getByRole('status')).toHaveTextContent('42')
+  await expect.element(output).toHaveTextContent('one two three')
+  const selected = () => getSelection().toString().trim()
+  await output.dblClick()
+  expect(selected()).toBe('two')
+  await output.tripleClick()
+  expect(selected()).toBe('one two three')
+  await output.click({ button: 'right' })
+  expect(events.find(e => e.type === 'contextmenu')?.button).toBe(2)
   expect(events.length).toBeGreaterThan(5)
-  expect(events.every(event => event.trusted)).toBe(true)
+  expect(events.every(e => e.isTrusted)).toBe(true)
 })
 
 test.skipIf(!import.meta.env.FASTCDP_TEST_FAILURE)('failure retains its rendered page', () => {
