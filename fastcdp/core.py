@@ -15,7 +15,7 @@ from fastcore.meta import delegates
 from fastcore.net import is_port_free, wait_port_free_async
 from fastcore.aio import wait_until
 from fastcore.xml import voids
-import websockets, json, platform, asyncio, inspect, base64, httpx
+import websockets, json, platform, asyncio, inspect, base64, httpx, secrets
 from contextlib import asynccontextmanager, nullcontext
 from collections.abc import Callable
 from html.parser import HTMLParser
@@ -135,8 +135,8 @@ async def connect(cls:CDP,
     self = cls(wsconn, debug=debug, command_timeout=command_timeout)
     url = self.wsconn if self.wsconn.startswith('ws') else f'ws://127.0.0.1:{self.wsconn}'
     self.ws = await websockets.connect(url, max_size=None, open_timeout=timeout)
-    self._reader = asyncio.create_task(self._read_loop())
-    self._keep = asyncio.create_task(self._keepalive())
+    self._disconnect = self.ws.close
+    self._tasks = [asyncio.create_task(self._read_loop()), asyncio.create_task(self._keepalive())]
     return self
 
 # %% #05ee1f38
@@ -170,10 +170,8 @@ async def close(self:CDP):
     for page in self._recording.copy():
         try: await page.stop_dom_text()
         except RuntimeError: pass
-    self._keep.cancel()
-    self._reader.cancel()
-    if (t := getattr(self, '_dialog_task', None)): t.cancel()
-    await self.ws.close()
+    for task in self._tasks: task.cancel()
+    await self._disconnect()
 
 @patch(as_prop=True)
 def is_open(self:CDP): return self.ws.state.name == 'OPEN'
@@ -453,9 +451,8 @@ async def wait_defined(self:Page, name:str, timeout:int=10):
 async def _release(self:Page):
     for name in ('_console','_network','_ws'):
         if buf := vars(self).pop(name, None): buf.close()
-    if self in self.cdp._recording:
-        try: await self.stop_dom_text()
-        except RuntimeError: pass
+    try: await self.stop_dom_text()
+    except RuntimeError: pass
 
 @patch
 async def close(self:Page):
@@ -530,9 +527,6 @@ async def __aenter__(self:Page): return self
 async def __aexit__(self:Page, *exc): await self.close()
 
 # %% #0bf3d185
-_nav_evs = ('Page.frameNavigated','Page.navigatedWithinDocument')
-
-
 def _check_wait(wait):
     if wait not in (None, 'domcontentloaded', 'load'): raise ValueError("wait must be 'domcontentloaded', 'load', or None")
 
@@ -544,12 +538,9 @@ async def _enable_navigation(page, wait):
     return page.on('Page.domContentEventFired' if wait == 'domcontentloaded' else 'Page.loadEventFired')
 
 
-async def _event_wait(q, deadline, pred, what):
+async def _event_wait(event, deadline, what):
     try:
-        async with asyncio.timeout_at(deadline):
-            while True:
-                m = await q.get()
-                if pred(m): return m
+        async with asyncio.timeout_at(deadline): return await event
     except TimeoutError as e: raise TimeoutError(f'Timed out waiting for {what}') from e
 
 # %% #f345a618
@@ -568,7 +559,7 @@ async def goto(self:Page,
         async with asyncio.timeout(timeout) as timer: r = await self.page.navigate(url=url)
         if isinstance(r, dict):
             if err := r.get('errorText'): raise RuntimeError(f'navigate {url[:100]}: {err}')
-            if lq is not None and r.get('loaderId'): await _event_wait(lq, timer.when(), noop, wait)
+            if lq is not None and r.get('loaderId'): await _event_wait(lq.get(), timer.when(), wait)
 
 # %% #dbca1de3
 @patch
@@ -711,14 +702,26 @@ async def ax_tree(self:Page,
     return build_ax_tree(await self.accessibility.getFullAXTree(**kwargs))
 
 # %% #92b49b0c
+@patch(as_prop=True)
+def root(self:AXNode):
+    "The full tree containing this node"
+    return self.parent.root if self.parent else self
+
+@patch
+def walk(self:AXNode):
+    "Yield this node and its descendants in tree order"
+    yield self
+    for child in self.children: yield from child.walk()
+
 def _ax_nodes(node, role, name, within, pred):
     if within is not None: node = node.find(within) if isinstance(within, str) else node.find(*within)
     if node is None: return
-    def walk(n):
-        match = name is None or (name.search(n.name) if isinstance(name, re.Pattern) else n.name.strip() == name.strip())
-        if (not role or role==n.role) and match and (pred is None or pred(n)): yield n
-        for child in n.children: yield from walk(child)
-    yield from walk(node)
+    regex = isinstance(name, re.Pattern)
+    if name is not None and not regex: name = name.strip()
+    for n in node.walk():
+        if role and role!=n.role: continue
+        if name is not None and not (name.search(n.name) if regex else name==n.name.strip()): continue
+        if pred is None or pred(n): yield n
 
 @patch
 def find(self:AXNode,
@@ -986,13 +989,18 @@ class AXScope:
     "Live accessibility queries on a page, a frame or the first matching subtree."
     def __init__(self, page, frame_id, within): store_attr()
 
-    async def _lookup(self, role, name, pred, timeout, action=False):
+    async def wait(self,
+        role:str=None, # Accessibility role to match exactly, as in `find`
+        name:str|re.Pattern=None, # Exact accessible name or compiled regex
+        pred:callable=None, # Extra test a matching node must pass
+        timeout:float=10, # Seconds to wait before raising
+        enabled:bool=False, # Wait until the first match is enabled
+    )->AXNode:
+        "Return the first matching node. Use its `root` for the full tree."
         async def probe():
             tree = await self.page.ax_tree(frame_id=self.frame_id)
             node = tree and tree.find(role, name, within=self.within, pred=pred)
-            if node is None: return
-            if not action: return tree
-            if not node.props.get('disabled'): return node
+            if node and (not enabled or not node.props.get('disabled')): return node
         return await wait_until(probe, f'ax node role={role!r} name={name!r}', timeout)
 
     async def click(self,
@@ -1009,7 +1017,7 @@ class AXScope:
         await self._activate(self.page.tap, role, name, pred, timeout)
 
     async def _activate(self, action, role, name, pred, timeout):
-        async def resolve(): return await self._lookup(role, name, pred, timeout, action=True)
+        async def resolve(): return await self.wait(role, name, pred, timeout, enabled=True)
         await action(resolve, timeout=timeout)
 
 @patch
@@ -1068,7 +1076,7 @@ async def fill(self:AXScope,
 ):
     "Wait for the first matching control to be enabled and replace its text once."
     async with _bounded('fill', timeout):
-        node = await self._lookup(role, name, pred, timeout, action=True)
+        node = await self.wait(role, name, pred, timeout, enabled=True)
         await self.page.fill_text(node, text)
 
 # %% #008b674e
@@ -1136,10 +1144,21 @@ async def type(self:Page,
 # %% #c126d3d4
 def _frame_url(f): return f['url'] + (f.get('urlFragment') or '')
 
-def _nav_url(m, fid):
-    p = m['params']
-    if m['method'] == 'Page.frameNavigated': return _frame_url(p['frame']) if p['frame']['id'] == fid else None
-    return p['url'] if p['frameId'] == fid else None
+async def _top_navigations(q, fid, lq):
+    "Yield each top-frame URL and the load queue to wait on, if any."
+    while True:
+        m = await q.get()
+        p = m['params']
+        if m['method'] == 'Page.frameNavigated':
+            if p['frame']['id'] == fid: yield _frame_url(p['frame']), None if p.get('type') == 'BackForwardCacheRestore' else lq
+        elif p['frameId'] == fid: yield p['url'], None
+
+@asynccontextmanager
+async def _nav_events(page, wait=None):
+    load = await _enable_navigation(page, wait)
+    fid = (await page.page.getFrameTree())['frame']['id']
+    async with page.on('Page.frameNavigated', 'Page.navigatedWithinDocument') as q, load as lq:
+        yield _top_navigations(q, fid, lq)
 
 @patch
 @asynccontextmanager
@@ -1151,13 +1170,10 @@ async def expect_navigation(self:Page,
 
     Put the action inside `async with page.expect_navigation():`. On exit, perform the requested wait. In-place updates need content waits instead. Starting this context after the action can miss its events.
     """
-    load = await _enable_navigation(self, wait)
-    fid = (await self.page.getFrameTree())['frame']['id']
-    async with self.on(*_nav_evs) as nq, load as lq:
+    async with _nav_events(self, wait) as events:
         async with asyncio.timeout(timeout) as timer: yield
-        nav = await _event_wait(nq, timer.when(), lambda m: _nav_url(m, fid) is not None, 'navigation')
-        if lq is not None and nav['method'] == 'Page.frameNavigated' and nav['params'].get('type') != 'BackForwardCacheRestore':
-            await _event_wait(lq, timer.when(), noop, wait)
+        _, load = await _event_wait(anext(events), timer.when(), 'navigation')
+        if load is not None: await _event_wait(load.get(), timer.when(), wait)
 
 @patch
 @delegates(Page.expect_navigation)
@@ -1184,13 +1200,9 @@ async def title(self:Page)->str:
 async def navigations(self:Page,
 ):
     "Stream top-frame URLs as the page navigates, including in-document history updates"
-    await self.page.enable()
-    fid = (await self.page.getFrameTree())['frame']['id']
-    async with self.on(*_nav_evs) as q:
+    async with _nav_events(self) as events:
         async def _urls():
-            while self.is_open:
-                m = await q.get()
-                if (u := _nav_url(m, fid)) is not None: yield u
+            while self.is_open: yield (await anext(events))[0]
         yield _urls()
 
 # %% #d09e0557
@@ -1228,17 +1240,6 @@ async def reload(self:Page,
     "Reload the page and perform the requested wait"
     if wait is None: return await self.page.reload(ignoreCache=ignore_cache)
     async with self.expect_navigation(wait=wait, timeout=timeout): await self.page.reload(ignoreCache=ignore_cache)
-
-# %% #e7343b80
-@patch
-async def wait(self:AXScope,
-    role:str=None, # Accessibility role to match exactly, as in `find`
-    name:str|re.Pattern=None, # Exact accessible name or compiled regex
-    pred:callable=None, # Extra test a matching node must pass, e.g. `lambda n: not n.props.get('disabled')`
-    timeout:float=10, # Seconds to wait before raising
-)->AXTree:
-    "Wait for a matching node, even if disabled, and return the entire fresh tree."
-    return await self._lookup(role, name, pred, timeout)
 
 # %% #37e1324c
 async def _wait_pages(cdp, select, what, timeout, previous=None):
@@ -1564,7 +1565,7 @@ async def handle_dialogs(self:CDP,
         self._dialog_answers,self._dialog_history = {},[]
         q = asyncio.Queue()
         self._events.setdefault('Page.javascriptDialogOpening', []).append((None,q))
-        self._dialog_task = asyncio.create_task(self._dialog_pump(q))
+        self._tasks.append(asyncio.create_task(self._dialog_pump(q)))
     kw = dict(accept=accept)
     if text is not None: kw['promptText'] = text
     self._dialog_answers[sid] = kw
@@ -1641,18 +1642,23 @@ async def expect_htmx(self:Page,
     timeout:float=10, # Maximum seconds to wait after the action
 ):
     "An async context manager: arm the htmx listener before the action in its block, then wait for the matching event"
-    n = await self.eval('window.__htmx_n = (window.__htmx_n || 0) + 1')
-    await self.eval(f'''(() => {{ window.__htmx_{n} = false;
+    key = f'window.__htmx_{secrets.token_hex(8)}'
+    await self.eval(f'''(() => {{
 const four = window.htmx?.version?.startsWith('4.');
 const name = {{swap: four ? 'htmx:after:swap' : 'htmx:afterSettle',
               request: four ? 'htmx:after:request' : 'htmx:afterRequest'}}[{json.dumps(event)}];
-const event = name ? (four ? name.replaceAll(':', htmx.config.metaCharacter) : name) : {json.dumps(event)};
-document.addEventListener(event, function h(e) {{
+const event = name ? (four ? name.replaceAll(':', htmx.config.metaCharacter || ':') : name) : {json.dumps(event)};
+const controller = {key} = new AbortController();
+document.addEventListener(event, e => {{
   const path = e.detail.ctx?.request?.action ?? e.detail.pathInfo?.requestPath;
-  if (!path?.includes({json.dumps(path)})) return;
-  window.__htmx_{n} = true; document.removeEventListener(event, h) }}) }})()''')
-    yield
-    await self.wait_for(f'window.__htmx_{n}', timeout)
+  if (path?.includes({json.dumps(path)})) controller.abort()
+}}, {{signal: controller.signal}}) }})()''')
+    try:
+        yield
+        await self.wait_for(f'{key}?.signal.aborted', timeout)
+    finally:
+        try: await self.eval(f'{key}?.abort(); delete {key}')
+        except (RuntimeError, websockets.ConnectionClosed): pass
 
 # %% #e4877f59
 @patch
