@@ -155,7 +155,7 @@ nmid
 
 `await page.sel_attrs('input', 'name', 'type')` returns one dictionary per matching element. Missing requested attributes have the value `None`. Omit the attribute names to read all attributes.
 
-Use `page.ax()` for live lookups. `fill` and `click` wait for an enabled control. To search inside one form or dialog, specify its role and name, for example `page.ax('dialog', 'Settings')`. The scope resolves afresh on each lookup. `wait` returns the whole tree when a node matches.
+Use `page.ax()` for live lookups. `fill` and `click` wait for an enabled control. To search inside one form or dialog, specify its role and name, for example `page.ax('dialog', 'Settings')`. The scope resolves afresh on each lookup. `node = await page.ax().wait('heading', 'Order received')` returns the matching node. Use `node.root` for the whole tree.
 
 ```python
 await page.ax().fill('textbox', 'Customer name:', 'Jeremy Howard')

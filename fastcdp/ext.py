@@ -85,8 +85,8 @@ class ExtCDP(CDP):
         debug:bool=None # Print events as they arrive?
     ):
         self = cls(debug=debug)
-        self.chan = chan
-        self._pump = asyncio.create_task(self._pump_events())
+        self.chan,self._disconnect = chan,chan.close
+        self._tasks = [asyncio.create_task(self._pump_events())]
         return self
 
     @classmethod
@@ -121,15 +121,6 @@ class ExtCDP(CDP):
         r = await self.chan.request(action=action, **kw)
         if 'error' in r: raise RuntimeError(f"{action}: {r['error']}")
         return obj2dict(r['result'])
-
-    async def close(self):
-        "Disconnect the channel and cancel event tasks. Leave the user's tabs and browser open."
-        for page in self._recording.copy():
-            try: await page.stop_dom_text()
-            except RuntimeError: pass
-        self._pump.cancel()
-        if (t := getattr(self, '_dialog_task', None)): t.cancel()
-        await self.chan.close()
 
     @property
     def is_open(self): return self.chan.is_open
